@@ -14,8 +14,8 @@ import {
   type McpSessionEndpoint,
 } from './mcp-bridge.js';
 import {
-  buildFullReplayPromptParts,
   buildIncrementalPromptParts,
+  buildInitialTurnPromptParts,
   buildMcpToolResultContent,
   computeHistoryPrefixDigest,
   extractReplayMetadata,
@@ -27,6 +27,7 @@ import {
 import {
   convertDshMessagesToAgySteps,
   hydrateAgyConversationDb,
+  repairAgyConversationDbTail,
   resolveAgyConversationDbPath,
   splitMessagesForTrajectorySync,
 } from './trajectory-db.js';
@@ -133,6 +134,53 @@ export function mapAcpUsageToDsh(usage?: AcpPromptUsage): TokenUsage | undefined
 }
 
 export const IMPLICIT_CACHE_TTL_MS = 3_300_000;
+export const MAX_EMPTY_OUTPUT_RETRIES = 2;
+
+function mergeContinuationUsage(
+  finalUsage: TokenUsage | undefined,
+  priorOutputTokens: number,
+  priorReasoningTokens: number,
+  fallbackUsage: TokenUsage | undefined,
+): TokenUsage | undefined {
+  if (!finalUsage) {
+    if (!fallbackUsage) return undefined;
+    if (priorOutputTokens <= fallbackUsage.outputTokens) return fallbackUsage;
+    const promptTokens =
+      fallbackUsage.inputTokens +
+      (fallbackUsage.cacheReadTokens ?? 0) +
+      (fallbackUsage.cacheWriteTokens ?? 0);
+    const outputTokens = priorOutputTokens;
+    const reasoningTokens =
+      fallbackUsage.reasoningTokens !== undefined || priorReasoningTokens > 0
+        ? Math.min(outputTokens, priorReasoningTokens)
+        : undefined;
+    return {
+      ...fallbackUsage,
+      outputTokens,
+      totalTokens: promptTokens + outputTokens,
+      ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    };
+  }
+  if (priorOutputTokens <= 0 && priorReasoningTokens <= 0) {
+    return finalUsage;
+  }
+  const promptTokens =
+    finalUsage.inputTokens +
+    (finalUsage.cacheReadTokens ?? 0) +
+    (finalUsage.cacheWriteTokens ?? 0);
+  const outputTokens = finalUsage.outputTokens + priorOutputTokens;
+  const hasReasoning =
+    typeof finalUsage.reasoningTokens === 'number' || priorReasoningTokens > 0;
+  const reasoningTokens = hasReasoning
+    ? Math.min(outputTokens, (finalUsage.reasoningTokens ?? 0) + priorReasoningTokens)
+    : undefined;
+  return {
+    ...finalUsage,
+    outputTokens,
+    totalTokens: promptTokens + outputTokens,
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+}
 
 export interface InFlightTurnUsageState {
   emittedInput: number;
@@ -570,13 +618,26 @@ export class SessionRuntime {
           : syncPlan.kind === 'warm-incremental' && !this.#activeAcpSessionId
             ? priorWarmSessionId
             : undefined;
+      let resumedAfterClosingToolTail = false;
       if (reloadSessionId && client.capabilities?.loadSession) {
         try {
+          const resumeDbPath = resolveAgyConversationDbPath(reloadSessionId);
+          if (fs.existsSync(resumeDbPath)) {
+            await waitForSqliteWalClear(resumeDbPath);
+            const repair = repairAgyConversationDbTail({
+              dbPath: resumeDbPath,
+              sessionId: reloadSessionId,
+            });
+            resumedAfterClosingToolTail = repair.appendedClosingStep;
+            if (repair.repaired && repair.remainingSteps === 0) {
+              throw new Error('Repaired session has zero remaining steps');
+            }
+          }
           await client.loadSession({ sessionId: reloadSessionId, endpoint, cwd: cfg.workingDirectory });
           this.#activeAcpSessionId = reloadSessionId;
           resumed = true;
         } catch {
-          // Even a timed-out load may have received the URL. Revoke it before cold replay.
+          // Even a timed-out load may have received the URL. Revoke it before trajectory rebuild.
           endpoint.dispose();
           this.#endpoint = undefined;
           endpoint = await this.#ensureEndpoint(cfg);
@@ -678,8 +739,20 @@ export class SessionRuntime {
               this.#activeRawModelId = targetRawModelId;
             }
             restoreBaselineFromAnchor(this.#activeAcpSessionId);
+            let effectiveTail = syncPlan.tailMessages;
+            if (
+              syncPlan.kind === 'resume-incremental' &&
+              syncPlan.anchorHadToolCalls &&
+              resumedAfterClosingToolTail
+            ) {
+              let firstNonTool = 0;
+              while (firstNonTool < effectiveTail.length && effectiveTail[firstNonTool]!.role === 'tool') {
+                firstNonTool++;
+              }
+              effectiveTail = effectiveTail.slice(firstNonTool);
+            }
             promptParts = await buildIncrementalPromptParts({
-              tailMessages: syncPlan.tailMessages,
+              tailMessages: effectiveTail,
               priorSystemPrompt: syncPlan.priorSystemPrompt,
               loadImage: this.#loadImage,
               signal: options.signal,
@@ -691,67 +764,65 @@ export class SessionRuntime {
           } else {
             targetRawModelId = await this.#openFreshSession(client, endpoint, options, cfg);
             const split = splitMessagesForTrajectorySync(options.messages);
-
-            if (split.hasPriorTurns && client.capabilities?.loadSession && this.#activeAcpSessionId) {
-              const freshSessionId = this.#activeAcpSessionId;
-              const dbPath = resolveAgyConversationDbPath(freshSessionId);
-              if (fs.existsSync(dbPath)) {
-                const convertedSteps = convertDshMessagesToAgySteps({
+            const convertedSteps = split.hasPriorTurns
+              ? convertDshMessagesToAgySteps({
                   historyMessages: split.historyMessages,
                   explicitSystem: options.system,
                   tools: options.tools,
                   bridgeToolNames: routingBridgeToolNames ?? false,
-                });
-                if (convertedSteps.length > 0) {
-                  try {
-                    await client.closeSession(freshSessionId);
-                    await waitForSqliteWalClear(dbPath);
-                    hydrateAgyConversationDb({
-                      dbPath,
-                      sessionId: freshSessionId,
-                      steps: convertedSteps,
-                    });
-                    await client.loadSession({
-                      sessionId: freshSessionId,
-                      endpoint,
-                      cwd: cfg.workingDirectory,
-                    });
-                    await client.setModel(freshSessionId, targetRawModelId);
-                    this.#activeAcpSessionId = freshSessionId;
-                    this.#activeRawModelId = targetRawModelId;
+                })
+              : [];
 
-                    const priorSystemPrompt = extractSystemPrompt(
-                      options.messages,
-                      options.system,
-                      split.historyMessages.length,
-                    );
-                    promptParts = await buildIncrementalPromptParts({
-                      tailMessages: split.tailMessages,
-                      priorSystemPrompt,
-                      loadImage: this.#loadImage,
-                      signal: options.signal,
-                    });
-                    if (options.purpose !== 'compaction') {
-                      const routing = formatHarnessGuidelines(
-                        undefined,
-                        routingBridgeToolNames ?? false,
-                      );
-                      if (routing) promptParts.unshift({ type: 'text', text: routing });
-                    }
-                  } catch {
-                    targetRawModelId = await this.#openFreshSession(
-                      client,
-                      endpoint,
-                      options,
-                      cfg,
-                    );
-                  }
-                }
+            if (convertedSteps.length > 0) {
+              if (!client.capabilities?.loadSession || !this.#activeAcpSessionId) {
+                throw new Error(
+                  'Cannot rebuild multi-turn history: agy ACP session/load capability is unavailable.',
+                );
               }
-            }
+              const freshSessionId = this.#activeAcpSessionId;
+              const dbPath = resolveAgyConversationDbPath(freshSessionId);
+              if (!fs.existsSync(dbPath)) {
+                throw new Error(
+                  `Cannot rebuild multi-turn history: expected agy SQLite trajectory database at ${dbPath}.`,
+                );
+              }
+              await client.closeSession(freshSessionId);
+              this.#clearActiveSessionState();
+              await waitForSqliteWalClear(dbPath);
+              hydrateAgyConversationDb({
+                dbPath,
+                sessionId: freshSessionId,
+                steps: convertedSteps,
+              });
+              await client.loadSession({
+                sessionId: freshSessionId,
+                endpoint,
+                cwd: cfg.workingDirectory,
+              });
+              await client.setModel(freshSessionId, targetRawModelId);
+              this.#activeAcpSessionId = freshSessionId;
+              this.#activeRawModelId = targetRawModelId;
 
-            if (!promptParts) {
-              promptParts = await buildFullReplayPromptParts({
+              const priorSystemPrompt = extractSystemPrompt(
+                options.messages,
+                options.system,
+                split.historyMessages.length,
+              );
+              promptParts = await buildIncrementalPromptParts({
+                tailMessages: split.tailMessages,
+                priorSystemPrompt,
+                loadImage: this.#loadImage,
+                signal: options.signal,
+              });
+              if (options.purpose !== 'compaction') {
+                const routing = formatHarnessGuidelines(
+                  undefined,
+                  routingBridgeToolNames ?? false,
+                );
+                if (routing) promptParts.unshift({ type: 'text', text: routing });
+              }
+            } else {
+              promptParts = await buildInitialTurnPromptParts({
                 messages: options.messages,
                 systemPrompt,
                 bridgeToolNames: routingBridgeToolNames,
@@ -792,6 +863,12 @@ export class SessionRuntime {
         let nextBlockIndex = 0;
         let stepOutputChars = 0;
         let stepThoughtChars = 0;
+        let hasVisibleText = false;
+        let pendingLeadingWhitespace = '';
+        let emptyOutputRetries = 0;
+        let accumulatedRetryOutputTokens = 0;
+        let accumulatedRetryReasoningTokens = 0;
+        let lastEmptyAttemptUsage: TokenUsage | undefined;
         let openBlock:
           | { index: number; type: 'reasoning' | 'text'; text: string }
           | undefined;
@@ -842,6 +919,7 @@ export class SessionRuntime {
           const ev = step.value;
 
           if (ev.kind === 'thought') {
+            if (!hasVisibleText) pendingLeadingWhitespace = '';
             if (openBlock && openBlock.type !== 'reasoning') {
               yield closeOpenBlock()!;
             }
@@ -857,6 +935,18 @@ export class SessionRuntime {
           }
 
           if (ev.kind === 'text') {
+            if (!hasVisibleText) {
+              if (ev.text.trim().length === 0) {
+                pendingLeadingWhitespace += ev.text;
+                continue;
+              }
+              hasVisibleText = true;
+            }
+            const textChunk =
+              pendingLeadingWhitespace.length > 0
+                ? pendingLeadingWhitespace + ev.text
+                : ev.text;
+            pendingLeadingWhitespace = '';
             if (openBlock && openBlock.type !== 'text') {
               yield closeOpenBlock()!;
             }
@@ -864,13 +954,14 @@ export class SessionRuntime {
               openBlock = { index: nextBlockIndex++, type: 'text', text: '' };
               yield { type: 'block-start', index: openBlock.index, blockType: 'text' };
             }
-            openBlock.text += ev.text;
-            stepOutputChars += ev.text.length;
-            yield { type: 'text-delta', index: openBlock.index, text: ev.text };
+            openBlock.text += textChunk;
+            stepOutputChars += textChunk.length;
+            yield { type: 'text-delta', index: openBlock.index, text: textChunk };
             continue;
           }
 
           if (ev.kind === 'tool-batch') {
+            pendingLeadingWhitespace = '';
             const closed = closeOpenBlock();
             if (closed) yield closed;
 
@@ -973,7 +1064,75 @@ export class SessionRuntime {
             );
             if (usage) {
               this.#cachedPromptBaseline = nextCachedPromptBaseline;
-              yield { type: 'usage', usage };
+            }
+
+            // Upstream Gemini occasionally concludes a heavy multi-step tool loop with reasoning
+            // followed only by "\n" or "" (`stopReason: 'end_turn'`). `agy`'s built-in empty-output
+            // check only catches zero-length strings, letting "\n" slip through and swallowing the
+            // user-visible reply. Automatically nudge the exact same warm ACP session to emit the
+            // actual final answer before closing the turn.
+            const canContinueEmptyOutput =
+              !hasVisibleText &&
+              ev.response.stopReason !== 'max_tokens' &&
+              ev.response.stopReason !== 'cancelled' &&
+              emptyOutputRetries < MAX_EMPTY_OUTPUT_RETRIES &&
+              !options.signal?.aborted &&
+              Boolean(this.#activeAcpSessionId) &&
+              client.alive;
+
+            if (canContinueEmptyOutput) {
+              pendingLeadingWhitespace = '';
+              if (usage) {
+                accumulatedRetryOutputTokens += usage.outputTokens;
+                accumulatedRetryReasoningTokens += usage.reasoningTokens ?? 0;
+                lastEmptyAttemptUsage = usage;
+              }
+              emptyOutputRetries += 1;
+              stepOutputChars = 0;
+              stepThoughtChars = 0;
+
+              const continuationParts: AcpPromptPart[] = [
+                {
+                  type: 'text',
+                  text: 'Your previous response contained no visible text output (empty or whitespace only). Provide your complete response directly now without repeating completed tool calls.',
+                },
+              ];
+              const retryTurnUsage = createInFlightTurnUsageState();
+              retryTurnUsage.estimatedPrevTotalTokens = this.#cachedPromptBaseline;
+              retryTurnUsage.pendingInputDeltaTokens = estimatePromptPartsTokens(continuationParts);
+              this.#inFlightTurnUsage = retryTurnUsage;
+
+              const retryPromise = client.prompt(
+                this.#activeAcpSessionId!,
+                continuationParts,
+                cfg.requestTimeoutMs > 0 ? cfg.requestTimeoutMs : undefined,
+              );
+              this.#inFlightPrompt = retryPromise;
+              retryPromise.then(
+                () => {
+                  if (this.#inFlightPrompt === retryPromise) {
+                    this.#inFlightPrompt = undefined;
+                  }
+                },
+                () => {
+                  if (this.#inFlightPrompt === retryPromise) {
+                    this.#inFlightPrompt = undefined;
+                  }
+                },
+              );
+              this.#attachPromptCompletion(retryPromise, queue);
+              continue;
+            }
+
+            pendingLeadingWhitespace = '';
+            const finalUsage = mergeContinuationUsage(
+              usage,
+              accumulatedRetryOutputTokens,
+              accumulatedRetryReasoningTokens,
+              lastEmptyAttemptUsage,
+            );
+            if (finalUsage) {
+              yield { type: 'usage', usage: finalUsage };
             }
 
             const stopReason =
@@ -993,7 +1152,8 @@ export class SessionRuntime {
 
           if (ev.kind === 'aborted') {
             this.#inFlightTurnUsage = undefined;
-            this.#inFlightPrompt = undefined;
+            // Preserve #inFlightPrompt so finally -> #abortInFlightTurn() awaits the cancelled
+            // session/prompt flush before closing the session and releasing SQLite locks.
             queue.close();
             throw ev.reason;
           }

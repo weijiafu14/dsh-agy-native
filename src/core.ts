@@ -47,15 +47,17 @@ export {
 export {
   AcpWorkerClient,
   classifyInBandAgyApiError,
+  isInBandStreamInterruptedNotice,
   type AcpAgentCapabilitiesSummary,
   type AcpNewSessionResult,
   type AcpStreamCallbacks,
 } from './acp-client.js';
 
 export {
+  MAX_USER_INPUT_STEP_BYTES,
   blocksToPlainText,
-  buildFullReplayPromptParts,
   buildIncrementalPromptParts,
+  buildInitialTurnPromptParts,
   buildMcpToolResultContent,
   cleanSystemPromptText,
   computeHistoryPrefixDigest,
@@ -64,6 +66,7 @@ export {
   formatHarnessGuidelines,
   isAmbientContextMessage,
   planSessionSync,
+  truncateUtf8Middle,
   type ImageBytesLoader,
   type PendingToolResolution,
   type SessionSyncDecision,
@@ -76,10 +79,13 @@ export {
   GEMINI_DUMMY_THOUGHT_SIGNATURE,
   convertDshMessagesToAgySteps,
   hydrateAgyConversationDb,
+  plannerPayloadHasToolCalls,
+  repairAgyConversationDbTail,
   resolveAgyConversationDbPath,
   splitMessagesForTrajectorySync,
   type ConvertedAgyStep,
   type ConvertedAgyToolCall,
+  type RepairAgyDbResult,
 } from './trajectory-db.js';
 
 export {

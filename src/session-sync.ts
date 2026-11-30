@@ -503,24 +503,60 @@ export async function buildIncrementalPromptParts(opts: {
 }
 
 /**
- * Replay completed history as text and send current inputs with their live attachments.
+ * Antigravity CLI (`agy`) hard-truncates any single `USER_INPUT` step at 192,000 UTF-8 bytes
+ * when constructing the upstream model prompt. Keep individual `USER_INPUT` steps safely below it.
  */
-export async function buildFullReplayPromptParts(opts: {
+export const MAX_USER_INPUT_STEP_BYTES = 176_000;
+
+function sliceUtf8Head(buf: Buffer, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  let end = Math.min(buf.byteLength, maxBytes);
+  while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) {
+    end--;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function sliceUtf8Tail(buf: Buffer, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  let start = Math.max(0, buf.byteLength - maxBytes);
+  while (start < buf.byteLength && (buf[start]! & 0b1100_0000) === 0b1000_0000) {
+    start++;
+  }
+  return buf.subarray(start).toString('utf8');
+}
+
+export function truncateUtf8Middle(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.byteLength <= maxBytes) return text;
+  const omitted = buf.byteLength - maxBytes;
+  const marker = `\n... [truncated ${omitted} bytes for step budget] ...\n`;
+  const markerBytes = Buffer.byteLength(marker, 'utf8');
+  if (maxBytes <= markerBytes + 32) {
+    return sliceUtf8Tail(buf, maxBytes);
+  }
+  const keepBytes = maxBytes - markerBytes;
+  const headBytes = Math.floor(keepBytes * 0.6);
+  const tailBytes = keepBytes - headBytes;
+  return sliceUtf8Head(buf, headBytes) + marker + sliceUtf8Tail(buf, tailBytes);
+}
+
+/**
+ * Build prompt parts for the first turn of a brand-new session (no prior completed turns).
+ * Multi-turn history is always hydrated natively into `agy`'s SQLite trajectory DB, never
+ * flattened into an XML `<conversation_history>` text blob.
+ */
+export async function buildInitialTurnPromptParts(opts: {
   messages: readonly RequestMessage[];
   systemPrompt?: string;
-  /** Legacy callers may supply presence only. */
-  hasTools?: boolean;
-  bridgeToolNames?: readonly string[];
+  bridgeToolNames?: readonly string[] | boolean;
   loadImage?: ImageBytesLoader;
   signal?: AbortSignal;
 }): Promise<AcpPromptPart[]> {
   const parts: AcpPromptPart[] = [];
-  const effectiveSystem =
-    opts.systemPrompt ?? extractSystemPrompt(opts.messages);
-  const guidelines = formatHarnessGuidelines(
-    effectiveSystem,
-    opts.bridgeToolNames ?? Boolean(opts.hasTools),
-  );
+  const effectiveSystem = opts.systemPrompt ?? extractSystemPrompt(opts.messages);
+  const guidelines = formatHarnessGuidelines(effectiveSystem, opts.bridgeToolNames ?? false);
   if (guidelines) {
     appendTextPart(parts, guidelines);
   }
@@ -531,57 +567,13 @@ export async function buildFullReplayPromptParts(opts: {
     return parts;
   }
 
-  let splitIdx = nonSystem.length;
-  while (splitIdx > 0) {
-    const role = nonSystem[splitIdx - 1]!.role;
-    if (role === 'assistant' || role === 'tool') break;
-    splitIdx--;
-  }
-
-  if (splitIdx > 0) {
-    appendTextPart(
-      parts,
-      'Prior conversation history (treat prior tool calls and results as already completed; address the latest request at the end):\n<conversation_history>',
-    );
-    for (let i = 0; i < splitIdx; i++) {
-      const msg = nonSystem[i]!;
-      if (msg.role === 'user') {
-        const plain = blocksToPlainText(msg.content).trim();
-        if (!plain) continue;
-        if (isAmbientContextMessage(msg)) {
-          appendTextPart(parts, `<runtime_context>\n${plain}\n</runtime_context>`);
-        } else {
-          appendTextPart(parts, '<user_turn>');
-          appendTextPart(parts, plain);
-          appendTextPart(parts, '</user_turn>');
-        }
-      } else if (msg.role === 'developer') {
-        const text = blocksToPlainText(msg.content).trim();
-        if (text) appendTextPart(parts, `<developer_context>\n${text}\n</developer_context>`);
-      } else if (msg.role === 'assistant') {
-        const text = blocksToPlainText(msg.content).trim();
-        if (text) appendTextPart(parts, `<assistant_turn>\n${text}\n</assistant_turn>`);
-      } else if (msg.role === 'tool') {
-        const toolMsg = msg as ToolResultMessage;
-        const text = blocksToPlainText(toolMsg.content);
-        appendTextPart(
-          parts,
-          `<tool_result id="${toolMsg.toolCallId}" status="${toolMsg.isError ? 'error' : 'ok'}">\n${text}\n</tool_result>`,
-        );
-      }
-    }
-    appendTextPart(parts, '</conversation_history>');
-  }
-
-  appendTextPart(parts, '<current_input>');
-  const current = await buildIncrementalPromptParts({
-    tailMessages: nonSystem.slice(splitIdx),
+  const currentParts = await buildIncrementalPromptParts({
+    tailMessages: nonSystem,
     priorSystemPrompt: effectiveSystem,
     loadImage: opts.loadImage,
     signal: opts.signal,
   });
-  parts.push(...current);
-  appendTextPart(parts, '</current_input>');
+  parts.push(...currentParts);
   return parts;
 }
 
@@ -608,6 +600,7 @@ export type SessionSyncDecision =
       resumeAcpSessionId: string;
       tailMessages: RequestMessage[];
       priorSystemPrompt?: string;
+      anchorHadToolCalls?: boolean;
     }
   | {
       kind: 'cold-full-replay';
@@ -617,8 +610,8 @@ export type SessionSyncDecision =
 /**
  * Deterministic 3-way synchronization state machine between DSH's `options.messages` and an ACP session:
  * 1. `resolve-pending-tools`: settle dispatched MCP tool calls with multimodal content + trailing notes.
- * 2. `warm-incremental` / `resume-incremental`: prefix & toolset unchanged -> send only tail additions.
- * 3. `cold-full-replay`: prefix mutated/compacted or toolset changed -> open fresh session and replay.
+ * 2. `warm-incremental` / `resume-incremental`: prefix & toolset unchanged (or aborted tail repairable in-place) -> send only tail additions.
+ * 3. `cold-full-replay`: prefix mutated/compacted or no resumable anchor -> open fresh session and hydrate native SQLite trajectory.
  */
 export function planSessionSync(opts: {
   messages: readonly RequestMessage[];
@@ -921,25 +914,36 @@ export function planSessionSync(opts: {
   // Legacy envelopes recorded before dshSessionId existed (undefined) remain resumable.
   // When active tool declarations change mid-session, `resume-incremental` closes the old
   // per-session worker and reloads the same `acpSessionId` with the updated MCP catalog.
-  // A suspended tool turn still needs trajectory rebuild: its HTTP request died with the transport.
+  // If a prior tool turn was aborted and a new user turn follows, we still resume the exact same
+  // `acpSessionId` after repairing the aborted SQLite tail in-place (preserving KV cache!).
+  // Only a crashed mid-tool turn awaiting its own live tool resolution (no new user turn yet)
+  // requires rebuilding the trajectory.
   const sameOrLegacyDshSession =
     !anchorReplay?.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
   const resumableAcpSessionId = isWarmSession
     ? opts.activeAcpSessionId
-    : opts.allowResumeFromReplay
-      ? anchorReplay?.acpSessionId
+    : opts.allowResumeFromReplay && anchorReplay?.acpSessionId
+      ? anchorReplay.acpSessionId
       : undefined;
+
+  const anchorHadToolCalls = messages[anchorIdx]!.content.some(
+    (block) => block.type === 'tool-call',
+  );
+  const tailHasNewUserTurn = tailMessages.some(
+    (m) => m.role === 'user' && !isAmbientContextMessage(m),
+  );
 
   if (
     resumableAcpSessionId &&
     sameOrLegacyDshSession &&
-    !messages[anchorIdx]!.content.some((block) => block.type === 'tool-call')
+    (!anchorHadToolCalls || tailHasNewUserTurn)
   ) {
     return {
       kind: 'resume-incremental',
       resumeAcpSessionId: resumableAcpSessionId,
       tailMessages,
       priorSystemPrompt,
+      ...(anchorHadToolCalls ? { anchorHadToolCalls: true } : {}),
     };
   }
 

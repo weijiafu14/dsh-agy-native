@@ -49,10 +49,40 @@ function readFakeTrajectoryDbSteps(sessionId) {
   if (!fs.existsSync(dbPath)) return undefined;
   const db = new DatabaseSync(dbPath);
   try {
-    return db.prepare('SELECT idx, step_type, step_payload FROM steps ORDER BY idx ASC').all();
+    return db.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC').all();
   } finally {
     db.close();
   }
+}
+
+function appendFakeDbStep(sessionId, stepType, status, payloadBuf) {
+  const stateDir = process.env.AGY_STATE_DIR?.trim();
+  if (!stateDir) return;
+  const dbPath = path.join(stateDir, 'conversations', `${sessionId}.db`);
+  if (!fs.existsSync(dbPath)) return;
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 3000;');
+    const row = db.prepare('SELECT COALESCE(MAX(idx), -1) + 1 AS nextIdx FROM steps').get();
+    const nextIdx = row.nextIdx;
+    db.prepare(
+      'INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload, step_format) VALUES (?, ?, ?, 0, ?, 0)',
+    ).run(nextIdx, stepType, status, payloadBuf ?? Buffer.alloc(0));
+  } finally {
+    db.close();
+  }
+}
+
+function fakeToolCallPlannerPayload() {
+  // Minimal valid protobuf: field 20 (bytes) -> field 7 (bytes) = "tc"
+  const inner = Buffer.from([0x3a, 0x02, 0x74, 0x63]);
+  return Buffer.concat([Buffer.from([0xa2, 0x01, inner.length]), inner]);
+}
+
+function fakeTextPlannerPayload(text) {
+  const txt = Buffer.from(text, 'utf8');
+  const inner = Buffer.concat([Buffer.from([0x0a, txt.length]), txt]);
+  return Buffer.concat([Buffer.from([0xa2, 0x01, inner.length]), inner]);
 }
 
 if (process.argv.includes('--help')) {
@@ -62,6 +92,7 @@ if (process.argv.includes('--help')) {
 
 const rl = createInterface({ input: process.stdin });
 const sessions = new Map();
+const createdInThisProcess = new Set();
 let sessionCounter = 0;
 
 function send(obj) {
@@ -139,6 +170,7 @@ rl.on('line', async (line) => {
       return;
     }
     const sessionId = `fake-sess-${process.pid}-${++sessionCounter}`;
+    createdInThisProcess.add(sessionId);
     initFakeTrajectoryDb(sessionId);
     sessions.set(sessionId, {
       mcpServer: msg.params?.mcpServers?.[0],
@@ -171,8 +203,12 @@ rl.on('line', async (line) => {
 
   if (msg.method === 'session/load') {
     const sessionId = msg.params.sessionId;
-    // The crash scenario saves one session. Other fixtures allow resuming any recorded ID.
-    if (fs.existsSync('saved-session') && fs.readFileSync('saved-session', 'utf8') !== sessionId) {
+    // The crash scenario saves one pre-crash session; newly created sessions in this process can always load.
+    if (
+      fs.existsSync('saved-session') &&
+      !createdInThisProcess.has(sessionId) &&
+      fs.readFileSync('saved-session', 'utf8') !== sessionId
+    ) {
       send({ id: msg.id, error: { code: -32000, message: 'No saved session' } });
       return;
     }
@@ -294,6 +330,165 @@ rl.on('line', async (line) => {
         content: { type: 'text', text: `member=${member} result=${reply.result.content[0].text} active=${sessions.size}` },
       } } });
       send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
+    if (textJoined.includes('WAIT_UNTIL_CANCELLED')) {
+      // Simulate real agy writing a USER_INPUT step and a CANCELED (status=6) step when aborted
+      appendFakeDbStep(sessionId, 14, 3, Buffer.from(textJoined, 'utf8'));
+      for (let i = 0; i < 40 && !sess.cancelled; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      appendFakeDbStep(sessionId, 15, 6, fakeTextPlannerPayload('aborted'));
+      send({ id: msg.id, result: { stopReason: 'cancelled' } });
+      return;
+    }
+
+    if (textJoined.includes('CALL_TOOL_THEN_ABORT') && sess.mcpServer) {
+      appendFakeDbStep(sessionId, 14, 3, Buffer.from(textJoined, 'utf8'));
+      appendFakeDbStep(sessionId, 15, 3, fakeToolCallPlannerPayload());
+      const r1 = await callMcp(sess.mcpServer, 'tools/call', {
+        name: 'get_left',
+        arguments: { q: 'turn18-step6' },
+      });
+      if (sess.cancelled || r1?.error || !r1?.result) {
+        appendFakeDbStep(sessionId, 132, 6, Buffer.from('canceled', 'utf8'));
+        send({ id: msg.id, result: { stopReason: 'cancelled' } });
+        return;
+      }
+      // Step 6 succeeded in agy DB (status=3 DONE)
+      appendFakeDbStep(sessionId, 132, 3, Buffer.from(r1.result.content[0].text, 'utf8'));
+      // Step 7 starts tool calls and holds until user aborts -> writes orphaned tool planner + status=6 MCP_TOOL
+      appendFakeDbStep(sessionId, 15, 3, fakeToolCallPlannerPayload());
+      for (let i = 0; i < 40 && !sess.cancelled; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      appendFakeDbStep(sessionId, 132, 6, Buffer.from('canceled-step7', 'utf8'));
+      send({ id: msg.id, result: { stopReason: 'cancelled' } });
+      return;
+    }
+
+    if (textJoined.includes('ALWAYS_WHITESPACE_FINAL') || sess.alwaysWhitespace) {
+      sess.alwaysWhitespace = true;
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n' } },
+        },
+      });
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 100,
+            outputTokens: 20,
+            cachedReadTokens: 1000,
+            cachedWriteTokens: 0,
+            thoughtTokens: 15,
+            totalTokens: 1120,
+          },
+        },
+      });
+      return;
+    }
+
+    if (
+      textJoined.includes('Your previous response contained no visible text output') &&
+      sess.pendingEmptyRecovery
+    ) {
+      const recovered = sess.pendingEmptyRecovery;
+      sess.pendingEmptyRecovery = undefined;
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `${recovered}:Turn=${sess.prompts}:Session=${sessionId}` },
+          },
+        },
+      });
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 500,
+            outputTokens: 300,
+            cachedReadTokens: 144_500,
+            cachedWriteTokens: 0,
+            thoughtTokens: 100,
+            totalTokens: 145_300,
+          },
+        },
+      });
+      return;
+    }
+
+    if (
+      textJoined.includes('CALL_TOOL_THEN_WHITESPACE_FINAL') &&
+      !textJoined.includes('<conversation_history>') &&
+      sess.mcpServer
+    ) {
+      const r1 = await callMcp(sess.mcpServer, 'tools/call', {
+        name: 'get_left',
+        arguments: { q: 'step-1' },
+      });
+      if (sess.cancelled || r1?.error || !r1?.result) {
+        send({ id: msg.id, result: { stopReason: 'cancelled' } });
+        return;
+      }
+      // Simulate Turn 17 bug: stream interrupted notice + reasoning + "\n" only + end_turn!
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\n⚠ The stream was interrupted. Please continue the task you were working on.\n',
+            },
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'Synthesized all tool outputs.' },
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: '\n' },
+          },
+        },
+      });
+      sess.pendingEmptyRecovery = `Recovered(${r1.result.content[0].text})`;
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 10_000,
+            outputTokens: 4_236,
+            cachedReadTokens: 144_516,
+            cachedWriteTokens: 0,
+            thoughtTokens: 3_322,
+            totalTokens: 158_752,
+          },
+        },
+      });
       return;
     }
 
@@ -512,10 +707,17 @@ rl.on('line', async (line) => {
       });
       return;
     } else {
+      appendFakeDbStep(sessionId, 14, 3, Buffer.from(textJoined, 'utf8'));
       const imgTag = imagePart ? ` [img:${imagePart.mimeType}:${imagePart.data.length}]` : '';
-      const echoTag = textJoined.includes('ECHO_PROMPT')
-        ? ` Prompt=${JSON.stringify(textJoined)}`
-        : '';
+      const dbText = (sess.dbSteps ?? [])
+        .map((r) => (r.step_payload ? Buffer.from(r.step_payload).toString('utf8') : ''))
+        .join('\n');
+      const echoTag =
+        textJoined.includes('ECHO_PROMPT') || dbText.includes('ECHO_PROMPT')
+          ? ` Prompt=${JSON.stringify(textJoined)}${dbText ? ` DbText=${JSON.stringify(dbText)}` : ''}`
+          : '';
+      const replyText = `Session=${sessionId} Turn=${sess.prompts} Model=${sess.modelId}${imgTag}${echoTag}`;
+      appendFakeDbStep(sessionId, 15, 3, fakeTextPlannerPayload('ok'));
       send({
         method: 'session/update',
         params: {
@@ -524,7 +726,7 @@ rl.on('line', async (line) => {
             sessionUpdate: 'agent_message_chunk',
             content: {
               type: 'text',
-              text: `Session=${sessionId} Turn=${sess.prompts} Model=${sess.modelId}${imgTag}${echoTag}`,
+              text: replyText,
             },
           },
         },

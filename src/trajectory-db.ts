@@ -15,6 +15,8 @@ import {
   cleanSystemPromptText,
   formatHarnessGuidelines,
   isAmbientContextMessage,
+  MAX_USER_INPUT_STEP_BYTES,
+  truncateUtf8Middle,
 } from './session-sync.js';
 
 /**
@@ -267,7 +269,23 @@ export function convertDshMessagesToAgySteps(opts: {
       sections.push('Continue.');
     }
 
-    steps.push({ kind: 'user-input', text: sections.join('\n\n') });
+    // Maintain valid Gemini turn alternation when a prior turn ended right after a tool batch
+    // (e.g. an aborted mid-tool turn or an empty-text turn whose assistant message was skipped).
+    if (steps.length > 0 && steps[steps.length - 1]!.kind === 'planner-tool-batch') {
+      steps.push({
+        kind: 'planner-text',
+        text: '[Previous turn ended after tool execution without a final text reply.]',
+      });
+    }
+
+    let joined = sections.join('\n\n');
+    if (Buffer.byteLength(joined, 'utf8') > MAX_USER_INPUT_STEP_BYTES) {
+      // Preserve guidelines prefix and primary user input when a single historical USER_INPUT
+      // step would otherwise exceed agy's 192KB single-step ceiling.
+      joined = truncateUtf8Middle(joined, MAX_USER_INPUT_STEP_BYTES);
+    }
+
+    steps.push({ kind: 'user-input', text: joined });
   };
 
   for (let i = firstNonSystemIdx; i < historyMessages.length; i++) {
@@ -369,6 +387,16 @@ export function convertDshMessagesToAgySteps(opts: {
   // Flush any trailing buffered user/developer notes in historyMessages
   flushUserStep(false);
 
+  // If history ends directly on a tool batch (e.g. Turn 18 aborted after tool_result before
+  // producing a final reply), close the model turn so the upcoming tail USER_INPUT never follows
+  // a raw functionResponse turn without an intervening model turn.
+  if (steps.length > 0 && steps[steps.length - 1]!.kind === 'planner-tool-batch') {
+    steps.push({
+      kind: 'planner-text',
+      text: '[Previous turn ended after tool execution before a final reply.]',
+    });
+  }
+
   return steps;
 }
 
@@ -437,6 +465,7 @@ export function hydrateAgyConversationDb(opts: {
 
   const db = new DatabaseSync(opts.dbPath);
   try {
+    db.exec('PRAGMA busy_timeout = 3000;');
     const metaRow = db
       .prepare('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
       .get() as { trajectory_id?: string } | undefined;
@@ -601,6 +630,223 @@ export function hydrateAgyConversationDb(opts: {
 
       db.exec('COMMIT');
       return { insertedRows: rowIdx };
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function readVarint(buf: Uint8Array, offset: number): { value: number; next: number } | undefined {
+  let value = 0;
+  let shift = 0;
+  let i = offset;
+  while (i < buf.length && shift <= 49) {
+    const b = buf[i++]!;
+    value += (b & 0x7f) * 2 ** shift;
+    if ((b & 0x80) === 0) return { value, next: i };
+    shift += 7;
+  }
+  return undefined;
+}
+
+function scanProtobufFields(
+  buf: Uint8Array,
+  onField: (fieldNumber: number, wireType: number, bytes?: Uint8Array) => boolean | void,
+): void {
+  let i = 0;
+  while (i < buf.length) {
+    const tag = readVarint(buf, i);
+    if (!tag) return;
+    i = tag.next;
+    const fieldNumber = Math.floor(tag.value / 8);
+    const wireType = tag.value & 7;
+    if (wireType === 0) {
+      const v = readVarint(buf, i);
+      if (!v) return;
+      i = v.next;
+      if (onField(fieldNumber, wireType) === true) return;
+    } else if (wireType === 1) {
+      if (i + 8 > buf.length) return;
+      i += 8;
+      if (onField(fieldNumber, wireType) === true) return;
+    } else if (wireType === 2) {
+      const len = readVarint(buf, i);
+      if (!len || i + len.value > buf.length) return;
+      const start = len.next;
+      const end = start + len.value;
+      if (end > buf.length) return;
+      const slice = buf.subarray(start, end);
+      i = end;
+      if (onField(fieldNumber, wireType, slice) === true) return;
+    } else if (wireType === 5) {
+      if (i + 4 > buf.length) return;
+      i += 4;
+      if (onField(fieldNumber, wireType) === true) return;
+    } else {
+      return;
+    }
+  }
+}
+
+/**
+ * Inspect a `PLANNER_RESPONSE` step payload (protobuf) and return `true` if its
+ * `planner_response` body (top-level field 20) carries one or more `tool_calls` (field 7).
+ */
+export function plannerPayloadHasToolCalls(payload: Uint8Array | null | undefined): boolean {
+  if (!payload || payload.byteLength === 0) return false;
+  let found = false;
+  scanProtobufFields(payload, (fieldNumber, wireType, bytes) => {
+    if (fieldNumber === 20 && wireType === 2 && bytes) {
+      scanProtobufFields(bytes, (innerField, innerWire) => {
+        if (innerField === 7 && innerWire === 2) {
+          found = true;
+          return true;
+        }
+      });
+      return true;
+    }
+  });
+  return found;
+}
+
+export interface RepairAgyDbResult {
+  repaired: boolean;
+  deletedRows: number;
+  appendedClosingStep: boolean;
+  remainingSteps: number;
+}
+
+/**
+ * Repair an existing `agy` SQLite conversation database **in-place** after an aborted/interrupted
+ * turn so `session/load` can resume the exact same ACP session while preserving all earlier
+ * completed steps, real `thoughtSignature`s, and Gemini KV prefix cache:
+ * 1. Removes trailing incomplete/canceled steps (`status !== DONE`), orphaned tool-call
+ *    `PLANNER_RESPONSE` steps lacking completed `MCP_TOOL` results, and dangling `USER_INPUT`
+ *    steps that never received a model response.
+ * 2. If the clean prefix ends on a completed `MCP_TOOL` step (i.e. tools finished before abort),
+ *    appends a single closing text `PLANNER_RESPONSE` so the next `USER_INPUT` preserves strict
+ *    Gemini turn alternation.
+ * 3. No-ops without writing if the DB tail is already healthy.
+ */
+export function repairAgyConversationDbTail(opts: {
+  dbPath: string;
+  sessionId: string;
+}): RepairAgyDbResult {
+  if (!fs.existsSync(opts.dbPath)) {
+    return { repaired: false, deletedRows: 0, appendedClosingStep: false, remainingSteps: 0 };
+  }
+
+  const db = new DatabaseSync(opts.dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 3000;');
+    const rows = db
+      .prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC')
+      .all() as Array<{
+      idx: number;
+      step_type: number;
+      status: number;
+      step_payload: Uint8Array | null;
+    }>;
+
+    if (rows.length === 0) {
+      return { repaired: false, deletedRows: 0, appendedClosingStep: false, remainingSteps: 0 };
+    }
+
+    let keepLen = rows.length;
+    while (keepLen > 0) {
+      const tail = rows[keepLen - 1]!;
+      if (tail.status !== AGY_STEP_STATUS_DONE) {
+        keepLen--;
+        continue;
+      }
+      if (
+        tail.step_type === AGY_STEP_TYPE_PLANNER_RESPONSE &&
+        plannerPayloadHasToolCalls(tail.step_payload)
+      ) {
+        keepLen--;
+        continue;
+      }
+      if (tail.step_type === AGY_STEP_TYPE_USER_INPUT) {
+        keepLen--;
+        continue;
+      }
+      break;
+    }
+
+    const deletedRows = rows.length - keepLen;
+    const lastKept = keepLen > 0 ? rows[keepLen - 1]! : undefined;
+    const needClosingStep = Boolean(
+      lastKept && lastKept.step_type === AGY_STEP_TYPE_MCP_TOOL,
+    );
+
+    if (deletedRows === 0 && !needClosingStep) {
+      return {
+        repaired: false,
+        deletedRows: 0,
+        appendedClosingStep: false,
+        remainingSteps: rows.length,
+      };
+    }
+
+    const metaRow = db
+      .prepare('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
+      .get() as { trajectory_id?: string } | undefined;
+    const trajectoryId = metaRow?.trajectory_id || crypto.randomUUID();
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (deletedRows > 0) {
+        if (keepLen === 0) {
+          db.exec('DELETE FROM steps');
+        } else {
+          db.prepare('DELETE FROM steps WHERE idx > ?').run(lastKept!.idx);
+        }
+      }
+
+      if (needClosingStep) {
+        const nextIdx = lastKept!.idx + 1;
+        const closingText = '[Previous turn was interrupted after tool execution.]';
+        const sigMsg = pbBytes(2, pbBytes(1, GEMINI_DUMMY_THOUGHT_SIGNATURE));
+        const meta = encodeStepMetadata({
+          trajectoryId,
+          sessionId: opts.sessionId,
+          stepIndex: nextIdx,
+          source: AGY_SOURCE_MODEL,
+          executionId: crypto.randomUUID(),
+          epochSeconds: Math.max(1, Math.floor(Date.now() / 1000)),
+        });
+        const plannerBody = Buffer.concat([
+          pbBytes(1, closingText),
+          pbBytes(6, `bot-${crypto.randomUUID()}`),
+          pbBytes(8, closingText),
+          pbVarint(12, 2),
+          pbBytes(14, sigMsg),
+        ]);
+        const payload = Buffer.concat([
+          pbVarint(1, AGY_STEP_TYPE_PLANNER_RESPONSE),
+          pbVarint(4, AGY_STEP_STATUS_DONE),
+          pbBytes(5, meta),
+          pbBytes(20, plannerBody),
+        ]);
+        db.prepare(
+          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, ?, ?, 0, ?, ?, 0)',
+        ).run(nextIdx, AGY_STEP_TYPE_PLANNER_RESPONSE, AGY_STEP_STATUS_DONE, meta, payload);
+      }
+
+      db.exec('COMMIT');
+      return {
+        repaired: true,
+        deletedRows,
+        appendedClosingStep: needClosingStep,
+        remainingSteps: keepLen + (needClosingStep ? 1 : 0),
+      };
     } catch (err) {
       try {
         db.exec('ROLLBACK');

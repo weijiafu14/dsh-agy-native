@@ -13,10 +13,11 @@ import {
   DEFAULT_MAX_CONTEXT_WINDOW,
   GEMINI_DUMMY_THOUGHT_SIGNATURE,
   LoopbackMcpBridge,
+  MAX_USER_INPUT_STEP_BYTES,
   McpSessionEndpoint,
   buildCatalogEntries,
-  buildFullReplayPromptParts,
   buildIncrementalPromptParts,
+  buildInitialTurnPromptParts,
   buildMcpToolResultContent,
   clampEffectiveContextWindow,
   classifyInBandAgyApiError,
@@ -30,14 +31,18 @@ import {
   formatHarnessGuidelines,
   hydrateAgyConversationDb,
   isAmbientContextMessage,
+  isInBandStreamInterruptedNotice,
   planSessionSync,
+  plannerPayloadHasToolCalls,
   reconcileFinalStepUsage,
+  repairAgyConversationDbTail,
   resolveAgyAcpConfig,
   resolveAgyBinary,
   sanitizeMcpToolArguments,
   splitMessagesForTrajectorySync,
   supportsProcessPerSession,
   truncateToolOutputUtf8,
+  truncateUtf8Middle,
 } from '../dist/core.js';
 
 test('createSanitizedAgyEnv strips ambient API keys to preserve subscription OAuth', () => {
@@ -404,17 +409,16 @@ test('planSessionSync preserves warm session on tail appends, resolves pending t
   const incText = incParts.map((p) => p.text).join('\n');
   assert.ok(incText.indexOf('2026-11-26T12:30:00+08:00') < incText.indexOf('Now read README.md'));
 
-  // Cold replay preserves structured tool calls, tool results, and current input
-  const replayParts = await buildFullReplayPromptParts({
-    messages: turn2Messages,
-  });
-  const combinedReplayText = replayParts.map((p) => (p.type === 'text' ? p.text : '')).join('\n');
-  assert.match(combinedReplayText, /<tool_call id="call_1" name="bash">/);
-  assert.match(combinedReplayText, /<tool_result id="call_1" status="ok">/);
-  assert.match(combinedReplayText, /Now read README\.md/);
+  // Trajectory split + native conversion preserves structured tool calls, tool results, and current input
+  const split = splitMessagesForTrajectorySync(turn2Messages);
+  assert.equal(split.hasPriorTurns, true);
+  const steps = convertDshMessagesToAgySteps({ historyMessages: split.historyMessages });
+  assert.ok(steps.some((s) => s.kind === 'planner-tool-batch' && s.calls[0]?.callId === 'call_1'));
+  const tailParts = await buildIncrementalPromptParts({ tailMessages: split.tailMessages });
+  assert.match(tailParts.map((p) => (p.type === 'text' ? p.text : '')).join('\n'), /Now read README\.md/);
 });
 
-test('formatHarnessGuidelines & buildFullReplayPromptParts strip third-party persona headers and place runtime reminders before human request', async () => {
+test('formatHarnessGuidelines & buildInitialTurnPromptParts strip third-party persona headers and place runtime reminders before human request', async () => {
   const rawSystem = [
     'You are an AI agent powered by DeepSeek Harness.',
     '',
@@ -432,9 +436,9 @@ test('formatHarnessGuidelines & buildFullReplayPromptParts strip third-party per
   assert.match(guidelines, /Use the read tool/);
   assert.equal(formatHarnessGuidelines(undefined, false), undefined);
 
-  const parts = await buildFullReplayPromptParts({
+  const parts = await buildInitialTurnPromptParts({
     systemPrompt: rawSystem,
-    hasTools: true,
+    bridgeToolNames: true,
     messages: [
       {
         id: 'human-1',
@@ -478,7 +482,7 @@ test('workspace guidelines match the registered bridge names, including PTC-only
   const setTools = names => endpoint.setTools(names.map(name => ({
     name, description: name, parameters: { type: 'object' },
   })));
-  const prompt = async () => (await buildFullReplayPromptParts({
+  const prompt = async () => (await buildInitialTurnPromptParts({
     messages: [], bridgeToolNames: endpoint.bridgeToolNames,
   }))[0].text;
 
@@ -1049,31 +1053,37 @@ test('reconcileFinalStepUsage preserves exact cumulative billing while keeping f
   assert.equal(fallbackUsage.inputTokens + (fallbackUsage.cacheReadTokens ?? 0), 183_000);
 });
 
-test('cold replay loads only current images and keeps consecutive teammate reports after the last tool result', async () => {
+test('trajectory split loads only current images and keeps consecutive teammate reports after the last tool result', async () => {
   const text = value => ({ type: 'text', text: value });
   const image = id => ({ type: 'image', attachment: { attachmentId: id, width: 10, height: 20 } });
   const read = [];
-  const parts = await buildFullReplayPromptParts({
-    messages: [
-      { role: 'user', content: [image('old.png')] },
-      { role: 'assistant', content: [text('Checking')] },
-      { role: 'tool', toolCallId: 'a', content: [text('Checked'), image('tool.png')] },
-      { role: 'user', content: [text('Programmer report')] },
-      { role: 'developer', content: [text('Current team context')] },
-      { role: 'user', content: [text('Reviewer report'), image('current.png')] },
-      { role: 'user', content: [text('Coordinator report')] },
-    ],
+  const messages = [
+    { role: 'user', content: [image('old.png')] },
+    { role: 'assistant', content: [text('Checking')] },
+    { role: 'tool', toolCallId: 'a', content: [text('Checked'), image('tool.png')] },
+    { role: 'user', content: [text('Programmer report')] },
+    { role: 'developer', content: [text('Current team context')] },
+    { role: 'user', content: [text('Reviewer report'), image('current.png')] },
+    { role: 'user', content: [text('Coordinator report')] },
+  ];
+  const split = splitMessagesForTrajectorySync(messages);
+  assert.equal(split.hasPriorTurns, true);
+  const steps = convertDshMessagesToAgySteps({ historyMessages: split.historyMessages });
+  const historyText = steps.map(s => (s.kind === 'user-input' || s.kind === 'planner-text' ? s.text : '')).join('\n');
+  assert.match(historyText, /old\.png/);
+  assert.match(historyText, /tool\.png/);
+  assert.doesNotMatch(historyText, /report/);
+
+  const tailParts = await buildIncrementalPromptParts({
+    tailMessages: split.tailMessages,
     loadImage: async ref => {
       read.push(ref.attachmentId);
       return { mimeType: 'image/png', base64: 'eA==' };
     },
   });
   assert.deepEqual(read, ['current.png']);
-  assert.equal(parts.filter(p => p.type === 'image').length, 1);
-  const [history, current] = parts.map(p => p.text ?? '[pixels]').join('\n').split('<current_input>');
-  assert.match(history, /old\.png/);
-  assert.match(history, /tool\.png/);
-  assert.doesNotMatch(history, /report|pixels/);
+  assert.equal(tailParts.filter(p => p.type === 'image').length, 1);
+  const current = tailParts.map(p => p.text ?? '[pixels]').join('\n');
   assert.match(current, /Programmer report[\s\S]*Reviewer report[\s\S]*\[pixels\][\s\S]*Coordinator report/);
   assert.equal(current.match(/<user_message>/g)?.length, 3);
 });
@@ -1557,4 +1567,222 @@ test('convertDshMessagesToAgySteps & hydrateAgyConversationDb convert non-Gemini
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('isInBandStreamInterruptedNotice matches standalone agy banner without false positives in prose', () => {
+  assert.equal(
+    isInBandStreamInterruptedNotice(
+      '\n⚠ The stream was interrupted. Please continue the task you were working on.\n',
+    ),
+    true,
+  );
+  assert.equal(
+    isInBandStreamInterruptedNotice(
+      'Here is what happened: ⚠ The stream was interrupted. Please continue the task you were working on.',
+    ),
+    false,
+  );
+  assert.equal(isInBandStreamInterruptedNotice('Normal reply text'), false);
+});
+
+test('repairAgyConversationDbTail repairs aborted SQLite tails in-place while preserving earlier steps and KV cache prefix', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-repair-unit-'));
+  const dbPath = path.join(tmpDir, 'sess-repair.db');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+      CREATE TABLE steps (
+        idx integer PRIMARY KEY,
+        step_type integer NOT NULL DEFAULT 0,
+        status integer NOT NULL DEFAULT 0,
+        has_subtrajectory numeric NOT NULL DEFAULT false,
+        metadata blob, error_details blob, permissions blob, task_details blob, render_info blob,
+        step_payload blob, step_format integer NOT NULL DEFAULT 0
+      );
+    `);
+    db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)').run('traj-repair-1', 'sess-repair');
+    db.close();
+
+    // Seed Turn 1 (user + text reply) + Turn 2 (user + completed tool batch + aborted tool batch)
+    const steps = convertDshMessagesToAgySteps({
+      historyMessages: [
+        { role: 'user', content: [{ type: 'text', text: 'Turn 1 question' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 answer' }] },
+        { role: 'user', content: [{ type: 'text', text: 'Turn 2 question' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'tc-ok', name: 'read', arguments: '{"file_path":"a.ts"}' }],
+        },
+        { role: 'tool', toolCallId: 'tc-ok', content: [{ type: 'text', text: 'OK_CONTENT' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool-call', id: 'tc-canceled', name: 'read', arguments: '{"file_path":"b.ts"}' }],
+        },
+        { role: 'tool', toolCallId: 'tc-canceled', content: [{ type: 'text', text: 'CANCELED_CONTENT' }] },
+      ],
+      tools: [{ name: 'read', description: 'Read', parameters: { type: 'object' } }],
+      bridgeToolNames: ['read'],
+    });
+    hydrateAgyConversationDb({ dbPath, sessionId: 'sess-repair', steps });
+
+    // 1. Healthy DB (ends on closing text PLANNER_RESPONSE): zero-write no-op!
+    const healthy = repairAgyConversationDbTail({ dbPath, sessionId: 'sess-repair' });
+    assert.equal(healthy.repaired, false);
+    assert.equal(healthy.deletedRows, 0);
+    assert.equal(healthy.appendedClosingStep, false);
+
+    // Inspect plannerPayloadHasToolCalls on real encoded steps
+    const dbCheck = new DatabaseSync(dbPath);
+    const allRows = dbCheck.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC').all();
+    // [0:user, 1:planner-text, 2:user, 3:planner-tool(ok), 4:mcp-tool(ok), 5:planner-tool(canceled), 6:mcp-tool(canceled), 7:closing-text]
+    assert.equal(plannerPayloadHasToolCalls(allRows[1].step_payload), false);
+    assert.equal(plannerPayloadHasToolCalls(allRows[3].step_payload), true);
+    assert.equal(plannerPayloadHasToolCalls(allRows[5].step_payload), true);
+
+    // Capture exact raw bytes of Turn 1 reply (idx=1) and completed tool (idx=4) to prove in-place preservation
+    const origIdx1Payload = Buffer.from(allRows[1].step_payload);
+    const origIdx4Payload = Buffer.from(allRows[4].step_payload);
+
+    // 2. Simulate exact Turn 18 abort: drop closing step (idx=7) and mark idx=6 MCP_TOOL as status=6 (CANCELED)
+    dbCheck.prepare('DELETE FROM steps WHERE idx = 7').run();
+    dbCheck.prepare('UPDATE steps SET status = 6 WHERE idx = 6').run();
+    dbCheck.close();
+
+    const midToolRepair = repairAgyConversationDbTail({ dbPath, sessionId: 'sess-repair' });
+    assert.equal(midToolRepair.repaired, true);
+    assert.equal(midToolRepair.deletedRows, 2, 'Must delete canceled MCP_TOOL (idx=6) AND orphaned tool-call PLANNER_RESPONSE (idx=5)');
+    assert.equal(midToolRepair.appendedClosingStep, true, 'Must close completed MCP_TOOL (idx=4) with text PLANNER_RESPONSE');
+    assert.equal(midToolRepair.remainingSteps, 6);
+
+    const dbAfter1 = new DatabaseSync(dbPath);
+    const rowsAfter1 = dbAfter1.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC').all();
+    assert.deepEqual(
+      rowsAfter1.map((r) => [r.idx, r.step_type, r.status]),
+      [
+        [0, AGY_STEP_TYPE_USER_INPUT, 3],
+        [1, AGY_STEP_TYPE_PLANNER_RESPONSE, 3],
+        [2, AGY_STEP_TYPE_USER_INPUT, 3],
+        [3, AGY_STEP_TYPE_PLANNER_RESPONSE, 3],
+        [4, AGY_STEP_TYPE_MCP_TOOL, 3],
+        [5, AGY_STEP_TYPE_PLANNER_RESPONSE, 3],
+      ],
+    );
+    assert.equal(Buffer.compare(Buffer.from(rowsAfter1[1].step_payload), origIdx1Payload), 0);
+    assert.equal(Buffer.compare(Buffer.from(rowsAfter1[4].step_payload), origIdx4Payload), 0);
+    assert.equal(plannerPayloadHasToolCalls(rowsAfter1[5].step_payload), false);
+
+    // 3. Simulate Step-1 abort: append a dangling USER_INPUT (idx=6) with no model reply -> repair strips only idx=6!
+    dbAfter1
+      .prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload, step_format) VALUES (6, ?, 3, 0, ?, 0)')
+      .run(AGY_STEP_TYPE_USER_INPUT, Buffer.from([8, 14]));
+    dbAfter1.close();
+
+    const step1AbortRepair = repairAgyConversationDbTail({ dbPath, sessionId: 'sess-repair' });
+    assert.equal(step1AbortRepair.repaired, true);
+    assert.equal(step1AbortRepair.deletedRows, 1);
+    assert.equal(step1AbortRepair.appendedClosingStep, false);
+    assert.equal(step1AbortRepair.remainingSteps, 6);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('convertDshMessagesToAgySteps closes dangling tool batches after empty or aborted turns and caps huge user steps', () => {
+  const hugeUserText = '超大用户输入_'.repeat(16_000); // > 200KB
+  const historyMessages = [
+    { role: 'user', content: [{ type: 'text', text: hugeUserText }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'tc-14', name: 'web_fetch', arguments: '{"url":"https://t14"}' }],
+    },
+    { role: 'tool', toolCallId: 'tc-14', content: [{ type: 'text', text: 't14-result' }] },
+    // Turn 14 swallowed reply: whitespace-only "\n"
+    { role: 'assistant', content: [{ type: 'text', text: '\n' }] },
+    { role: 'user', content: [{ type: 'text', text: '说话呀' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'tc-18', name: 'read', arguments: '{"file_path":"core.js"}' }],
+    },
+    { role: 'tool', toolCallId: 'tc-18', content: [{ type: 'text', text: 't18-result' }] },
+    // Turn 18 aborted here right after tool result, before any assistant text!
+  ];
+
+  const steps = convertDshMessagesToAgySteps({
+    historyMessages,
+    tools: [
+      { name: 'web_fetch', description: 'Fetch', parameters: { type: 'object' } },
+      { name: 'read', description: 'Read', parameters: { type: 'object' } },
+    ],
+    bridgeToolNames: ['web_fetch', 'read'],
+  });
+
+  // Every planner-tool-batch must be closed by planner-text before the next user-input or tail!
+  assert.deepEqual(
+    steps.map((s) => s.kind),
+    ['user-input', 'planner-tool-batch', 'planner-text', 'user-input', 'planner-tool-batch', 'planner-text'],
+  );
+  assert.ok(
+    Buffer.byteLength(steps[0].text, 'utf8') <= MAX_USER_INPUT_STEP_BYTES,
+    'Oversized historical user-input step must be capped below agy 192KB limit',
+  );
+  assert.ok(!steps[0].text.includes('\uFFFD'));
+
+  // Verify truncateUtf8Middle stays valid UTF-8 on CJK text
+  const cjk = '中文测试内容'.repeat(200);
+  const shrunk = truncateUtf8Middle(cjk, 250);
+  assert.ok(Buffer.byteLength(shrunk, 'utf8') <= 250);
+  assert.ok(!shrunk.includes('\uFFFD'));
+});
+
+test('planSessionSync resumes same ACP session after aborted tool turn when a new user turn follows (preserving KV cache)', () => {
+  const u1 = { id: 'u-1', role: 'user', content: [{ type: 'text', text: 'Turn 18' }], source: { kind: 'user' } };
+  const digest = computeHistoryPrefixDigest([u1]);
+  const a1Tool = {
+    id: 'a-1',
+    role: 'assistant',
+    content: [{ type: 'tool-call', id: 'tc-1', name: 'read', arguments: '{"file_path":"core.js"}' }],
+    source: {
+      provider: 'agy-acp',
+      model: 'gemini-4-neon',
+      replayState: {
+        response: {
+          version: 1,
+          dshSessionId: 'dsh-abort-1',
+          acpSessionId: 'acp-sess-keep-cache',
+          rawModelId: 'gemini-4-neon-high',
+          syncedMessageCount: 2,
+          toolsFingerprint: 'fp-1',
+          historyPrefixDigest: digest,
+        },
+      },
+    },
+  };
+  const tr1 = { id: 't-1', role: 'tool', toolCallId: 'tc-1', content: [{ type: 'text', text: 'ok' }] };
+  const u2 = { id: 'u-2', role: 'user', content: [{ type: 'text', text: 'Turn 19 continue' }], source: { kind: 'user' } };
+
+  // 1. Aborted tool turn followed by new user turn -> resume-incremental on the SAME ACP session!
+  const afterAbort = planSessionSync({
+    messages: [u1, a1Tool, tr1, u2],
+    activeAcpSessionId: undefined,
+    currentToolsFingerprint: 'fp-1',
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-abort-1',
+  });
+  assert.equal(afterAbort.kind, 'resume-incremental');
+  assert.equal(afterAbort.resumeAcpSessionId, 'acp-sess-keep-cache');
+  assert.equal(afterAbort.anchorHadToolCalls, true);
+
+  // 2. Mid-tool crash with ONLY tool result (no new user turn yet) -> cold SQLite trajectory rebuild
+  const midCrash = planSessionSync({
+    messages: [u1, a1Tool, tr1],
+    activeAcpSessionId: undefined,
+    currentToolsFingerprint: 'fp-1',
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-abort-1',
+  });
+  assert.equal(midCrash.kind, 'cold-full-replay');
 });

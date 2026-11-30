@@ -11,6 +11,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
 fs.chmodSync(FAKE_AGY_PATH, 0o755);
 
+const SUITE_AGY_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-suite-state-'));
+const ORIG_AGY_STATE_DIR = process.env.AGY_STATE_DIR;
+process.env.AGY_STATE_DIR = SUITE_AGY_STATE_DIR;
+test.after(() => {
+  if (ORIG_AGY_STATE_DIR === undefined) delete process.env.AGY_STATE_DIR;
+  else process.env.AGY_STATE_DIR = ORIG_AGY_STATE_DIR;
+  fs.rmSync(SUITE_AGY_STATE_DIR, { recursive: true, force: true });
+});
+
 async function collectChunks(iterable) {
   const chunks = [];
   for await (const chunk of iterable) {
@@ -365,8 +374,8 @@ test('AgyAcpAdapter resets ACP session on prefix compaction (between turns and m
     const t3Finish = t3Chunks.find((c) => c.type === 'finish');
     const sess2 = t3Finish.replayState.response.acpSessionId;
     assert.notEqual(sess2, sess1, 'Prefix compaction must force a fresh ACP session');
-    assert.match(t3Text, new RegExp(`Session=${sess2} Turn=1`));
-    assert.match(t3Text, /<conversation_history>/);
+    assert.match(t3Text, new RegExp(`Session=${sess2} Turn=2`));
+    assert.doesNotMatch(t3Text, /<conversation_history>/);
     assert.match(t3Text, /COMPACTED_SUMMARY_MARKER/);
     assert.doesNotMatch(t3Text, /DROPPED_SECRET_TURN_1/);
 
@@ -442,7 +451,8 @@ test('AgyAcpAdapter resets ACP session on prefix compaction (between turns and m
     const t4FinalFinish = t4AfterMidCompact.find((c) => c.type === 'finish');
     const sess3 = t4FinalFinish.replayState.response.acpSessionId;
     assert.notEqual(sess3, sess2, 'Mid-turn compaction must abort stale ACP session and open a fresh one');
-    assert.match(t4FinalText, new RegExp(`Session=${sess3} Turn=1`));
+    assert.match(t4FinalText, new RegExp(`Session=${sess3} Turn=2`));
+    assert.doesNotMatch(t4FinalText, /<conversation_history>/);
     assert.match(t4FinalText, /MID_TURN_COMPACTED_SUMMARY/);
     assert.match(t4FinalText, /LEFT_OUT/);
     assert.match(t4FinalText, /RIGHT_OUT/);
@@ -506,8 +516,8 @@ test('AgyAcpAdapter resets ACP session on prefix compaction (between turns and m
       const compactedResumeFinish = compactedResumeChunks.find((c) => c.type === 'finish');
       const sessAfterCompactedResume = compactedResumeFinish.replayState.response.acpSessionId;
       assert.notEqual(sessAfterCompactedResume, sess3, 'Compacted history must not resume stale ACP session');
-      assert.match(compactedResumeText, new RegExp(`Session=${sessAfterCompactedResume} Turn=1`));
-      assert.match(compactedResumeText, /<conversation_history>/);
+      assert.match(compactedResumeText, new RegExp(`Session=${sessAfterCompactedResume} Turn=2`));
+      assert.doesNotMatch(compactedResumeText, /<conversation_history>/);
       assert.match(compactedResumeText, /POST_RESTART_COMPACTED_SUMMARY/);
     } finally {
       await resumedAdapter.dispose();
@@ -1264,5 +1274,341 @@ test('AgyAcpAdapter reuses the exact same warm ACP session for mid-turn compacti
   } finally {
     await adapter.dispose();
     fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Bug 1 regression: recovers from whitespace-only final reply after tool calls on same warm session and suppresses stream-interrupted banner', { timeout: 10000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bug1-test-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    const messages = [
+      {
+        id: 'u-b1-1',
+        role: 'user',
+        content: [{ type: 'text', text: 'CALL_TOOL_THEN_WHITESPACE_FINAL' }],
+        source: { kind: 'user' },
+      },
+    ];
+
+    // Step 1: tool call
+    const step1Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug1-1',
+        messages,
+        tools,
+      }),
+    );
+    const step1Finish = step1Chunks.find((c) => c.type === 'finish');
+    assert.equal(step1Finish.reason.kind, 'tool-calls');
+    const sessId = step1Finish.replayState.response.acpSessionId;
+    const step1Blocks = step1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
+    const tc = step1Blocks.find((b) => b.type === 'tool-call');
+    assert.ok(tc);
+
+    messages.push(
+      {
+        id: 'a-b1-1',
+        role: 'assistant',
+        content: step1Blocks,
+        source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: step1Finish.replayState },
+      },
+      {
+        id: 't-b1-1',
+        role: 'tool',
+        toolCallId: tc.id,
+        content: [{ type: 'text', text: 'TOOL_DATA_OK' }],
+        source: { kind: 'tool' },
+      },
+    );
+
+    // Step 2: fake-agy emits stream-interrupted banner + reasoning + "\n" + end_turn,
+    // then adapter nudges same warm ACP session and recovers the real reply!
+    const step2Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug1-1',
+        messages,
+        tools,
+      }),
+    );
+    const step2Finish = step2Chunks.find((c) => c.type === 'finish');
+    assert.equal(step2Finish.reason.kind, 'stop');
+    assert.equal(step2Finish.replayState.response.acpSessionId, sessId, 'Recovery must stay on the exact same warm ACP session');
+
+    const step2Blocks = step2Chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
+    const textBlocks = step2Blocks.filter((b) => b.type === 'text');
+    assert.equal(textBlocks.length, 1, 'Must emit only the recovered text block (no phantom "\\n" or banner)');
+    assert.doesNotMatch(textBlocks[0].text, /The stream was interrupted/);
+    assert.match(textBlocks[0].text, new RegExp(`Recovered\\(TOOL_DATA_OK\\):Turn=2:Session=${sessId}`));
+
+    // Usage must preserve token-meter invariants and single-step prompt pressure
+    const usageChunk = step2Chunks.findLast((c) => c.type === 'usage');
+    assert.ok(usageChunk);
+    const u = usageChunk.usage;
+    const promptTokens = u.inputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
+    assert.equal(u.totalTokens, promptTokens + u.outputTokens);
+    assert.ok((u.reasoningTokens ?? 0) <= u.outputTokens);
+    assert.ok(promptTokens < 200_000, `Prompt pressure must remain single-step, got ${promptTokens}`);
+    assert.ok(u.outputTokens > 4_236, 'Merged outputTokens should account for both empty attempt and recovered reply');
+
+    // Also verify exhausted retries on ALWAYS_WHITESPACE_FINAL terminate cleanly without phantom "\n" text block
+    const exhaustedChunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug1-exhausted',
+        messages: [{ id: 'u-ex-1', role: 'user', content: [{ type: 'text', text: 'ALWAYS_WHITESPACE_FINAL' }] }],
+        tools: [],
+      }),
+    );
+    const exhaustedFinish = exhaustedChunks.find((c) => c.type === 'finish');
+    assert.equal(exhaustedFinish.reason.kind, 'stop');
+    const exhaustedTextBlocks = exhaustedChunks.filter((c) => c.type === 'block-end' && c.block.type === 'text');
+    assert.equal(exhaustedTextBlocks.length, 0, 'Must never emit a whitespace-only "\\n" text block');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Bug 2 regression: in-place SQLite tail repair preserves KV cache on abort and cold rebuild uses SQLite exclusively without XML fallback', { timeout: 12000 }, async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bug2-test-'));
+  const prevStateDir = process.env.AGY_STATE_DIR;
+  process.env.AGY_STATE_DIR = path.join(tmpRoot, 'agy-state');
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: path.join(tmpRoot, 'cache'),
+    workingDirectory: tmpRoot,
+    resumeSessions: true,
+  });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+  let noDbAdapter;
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+
+    // Part A: Step-1 abort -> repairs SQLite tail in-place (strips dangling USER_INPUT + CANCELED step)
+    // and resumes the EXACT SAME ACP session ID (KV cache preserved!).
+    const t1Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug2-step1-abort',
+        messages: [{ id: 'u-t1', role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+        tools: [],
+      }),
+    );
+    const t1Finish = t1Chunks.find((c) => c.type === 'finish');
+    const origSessId = t1Finish.replayState.response.acpSessionId;
+    const a1Msg = {
+      id: 'a-t1',
+      role: 'assistant',
+      content: t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+
+    const ac1 = new AbortController();
+    setTimeout(() => ac1.abort(new Error('User aborted Step 1')), 60);
+    await assert.rejects(
+      collectChunks(
+        adapter.stream({
+          provider: 'agy-acp',
+          model: 'gemini-4-carbon',
+          sessionId: 'dsh-bug2-step1-abort',
+          messages: [
+            { id: 'u-t1', role: 'user', content: [{ type: 'text', text: 'hello' }] },
+            a1Msg,
+            { id: 'u-t2', role: 'user', content: [{ type: 'text', text: 'WAIT_UNTIL_CANCELLED' }] },
+          ],
+          tools: [],
+          signal: ac1.signal,
+        }),
+      ),
+      /User aborted Step 1/,
+    );
+
+    const t3Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug2-step1-abort',
+        messages: [
+          { id: 'u-t1', role: 'user', content: [{ type: 'text', text: 'hello' }] },
+          a1Msg,
+          { id: 'u-t3', role: 'user', content: [{ type: 'text', text: 'INSPECT_DB_TRAJECTORY after step1 abort' }] },
+        ],
+        tools: [],
+      }),
+    );
+    const t3Finish = t3Chunks.find((c) => c.type === 'finish');
+    const t3Report = JSON.parse(
+      t3Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text,
+    );
+    assert.equal(
+      t3Finish.replayState.response.acpSessionId,
+      origSessId,
+      'Step-1 abort must repair SQLite tail in-place and resume the exact same ACP session (KV cache preserved)',
+    );
+    assert.equal(t3Report.dbStepTypes, '14,15', 'Only Turn 1 (14,15) remains after stripping dangling aborted Turn 2');
+    assert.equal(t3Report.hasHistoryTagInPrompt, false);
+
+    // Part B: Mid-tool abort (exact Turn 18 scenario: Step 6 tool succeeded, Step 7 aborted -> Turn 19 user turn)
+    // Must repair SQLite tail in-place (drop canceled Step 7, keep Step 6 MCP_TOOL, append closing PLANNER_RESPONSE),
+    // resume the EXACT SAME ACP session ID, and send ONLY Turn 19 without duplicating Step 6's tool output!
+    const u18 = { id: 'u-18-live', role: 'user', content: [{ type: 'text', text: 'CALL_TOOL_THEN_ABORT' }] };
+    const step6Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug2-midtool-abort',
+        messages: [u18],
+        tools,
+      }),
+    );
+    const step6Finish = step6Chunks.find((c) => c.type === 'finish');
+    assert.equal(step6Finish.reason.kind, 'tool-calls');
+    const toolSessId = step6Finish.replayState.response.acpSessionId;
+    const step6Blocks = step6Chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
+    const step6Tc = step6Blocks.find((b) => b.type === 'tool-call');
+    const a18Step6 = {
+      id: 'a-18-step6',
+      role: 'assistant',
+      content: step6Blocks,
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: step6Finish.replayState },
+    };
+    const tr18Step6 = {
+      id: 'tr-18-step6',
+      role: 'tool',
+      toolCallId: step6Tc.id,
+      content: [{ type: 'text', text: 'TURN_18_STEP6_UNIQUE_PAYLOAD' }],
+      source: { kind: 'tool' },
+    };
+
+    const ac2 = new AbortController();
+    setTimeout(() => ac2.abort(new Error('User aborted Turn 18 Step 7')), 80);
+    await assert.rejects(
+      collectChunks(
+        adapter.stream({
+          provider: 'agy-acp',
+          model: 'gemini-4-carbon',
+          sessionId: 'dsh-bug2-midtool-abort',
+          messages: [u18, a18Step6, tr18Step6],
+          tools,
+          signal: ac2.signal,
+        }),
+      ),
+      /User aborted Turn 18 Step 7/,
+    );
+
+    const turn19Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug2-midtool-abort',
+        messages: [
+          u18,
+          a18Step6,
+          tr18Step6,
+          { id: 'u-19-live', role: 'user', content: [{ type: 'text', text: 'INSPECT_DB_TRAJECTORY 你在自己修么？继续对话' }] },
+        ],
+        tools,
+      }),
+    );
+    const turn19Finish = turn19Chunks.find((c) => c.type === 'finish');
+    const turn19Report = JSON.parse(
+      turn19Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text,
+    );
+    assert.equal(
+      turn19Finish.replayState.response.acpSessionId,
+      toolSessId,
+      'Mid-tool abort followed by Turn 19 must repair DB in-place and resume the exact same ACP session (KV cache preserved)',
+    );
+    assert.equal(
+      turn19Report.dbStepTypes,
+      '14,15,132,15',
+      'Repaired DB must keep completed Step 6 (14,15,132), drop canceled Step 7, and append closing PLANNER_RESPONSE (15)',
+    );
+    assert.equal(turn19Report.hasHistoryTagInPrompt, false);
+    assert.doesNotMatch(
+      turn19Report.promptText,
+      /TURN_18_STEP6_UNIQUE_PAYLOAD/,
+      'Already-committed Step 6 tool output must not be duplicated in Turn 19 prompt',
+    );
+    assert.match(turn19Report.promptText, /你在自己修么？继续对话/);
+
+    // Part C: Cold rebuild on >320KB cross-model/compacted history -> SQLite trajectory hydration exclusively,
+    // and fails loudly (no silent XML fallback!) when the SQLite trajectory DB does not exist.
+    const hugeDump = 'OLD_WEB_FETCH_PAYLOAD_中文内容_0123456789\n'.repeat(4_000); // ~180KB each
+    const postAbortMessages = [
+      { id: 'u-13', role: 'user', content: [{ type: 'text', text: 'Turn 13 old question' }] },
+      { id: 'a-13', role: 'assistant', content: [{ type: 'tool-call', id: 'agy_call_12', name: 'get_left', arguments: '{"q":"13"}' }] },
+      { id: 't-13', role: 'tool', toolCallId: 'agy_call_12', content: [{ type: 'text', text: hugeDump }] },
+      { id: 'a-13f', role: 'assistant', content: [{ type: 'text', text: 'Turn 13 answer' }] },
+      { id: 'u-17', role: 'user', content: [{ type: 'text', text: 'Turn 17 question' }] },
+      { id: 'a-17', role: 'assistant', content: [{ type: 'tool-call', id: 'agy_call_26', name: 'get_left', arguments: '{"q":"17"}' }] },
+      { id: 't-17', role: 'tool', toolCallId: 'agy_call_26', content: [{ type: 'text', text: hugeDump }] },
+      { id: 'a-17f', role: 'assistant', content: [{ type: 'text', text: '\n' }] },
+      { id: 'u-18', role: 'user', content: [{ type: 'text', text: 'Turn 18 why empty reply' }] },
+      { id: 'a-18', role: 'assistant', content: [{ type: 'tool-call', id: 'agy_call_32', name: 'get_left', arguments: '{"q":"18"}' }] },
+      { id: 't-18', role: 'tool', toolCallId: 'agy_call_32', content: [{ type: 'text', text: 'TURN_18_READ_RESULT' }] },
+      { id: 'u-19', role: 'user', content: [{ type: 'text', text: 'INSPECT_DB_TRAJECTORY 你在自己修么？继续对话' }] },
+    ];
+
+    const hydratedChunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-bug2-hydrated',
+        messages: postAbortMessages,
+        tools,
+      }),
+    );
+    const hydratedReport = JSON.parse(
+      hydratedChunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text,
+    );
+    assert.equal(hydratedReport.hasHistoryTagInPrompt, false);
+    assert.ok(hydratedReport.promptBytes < 2_000, `Hydrated prompt should be tiny, got ${hydratedReport.promptBytes}`);
+    assert.ok(
+      hydratedReport.dbStepTypes.endsWith(',132,15'),
+      `Trailing aborted tool batch must be closed by PLANNER_RESPONSE (15), got ${hydratedReport.dbStepTypes}`,
+    );
+    assert.match(hydratedReport.promptText, /你在自己修么？继续对话/);
+
+    // Without a SQLite DB file (e.g. broken state dir), multi-turn cold rebuild must fail loudly instead of silently falling back to XML replay!
+    delete process.env.AGY_STATE_DIR;
+    noDbAdapter = new AgyAcpAdapter({ getConfig: () => cfg });
+    await assert.rejects(
+      collectChunks(
+        noDbAdapter.stream({
+          provider: 'agy-acp',
+          model: 'gemini-4-carbon',
+          sessionId: 'dsh-bug2-no-db',
+          messages: postAbortMessages,
+          tools,
+        }),
+      ),
+      /Cannot rebuild multi-turn history/,
+    );
+  } finally {
+    if (prevStateDir === undefined) delete process.env.AGY_STATE_DIR;
+    else process.env.AGY_STATE_DIR = prevStateDir;
+    await adapter.dispose();
+    await noDbAdapter?.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

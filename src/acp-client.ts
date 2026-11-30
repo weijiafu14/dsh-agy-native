@@ -26,6 +26,17 @@ const MAX_STDERR_TAIL_CHARS = 4096;
 const IN_BAND_API_ERROR_RE =
   /^\s*⚠\s*(?:API error \(attempt (\d+)\):\s*)?((?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|TOS_VIOLATION|UNAUTHENTICATED|INVALID_ARGUMENT)\s*\(code \d+\):[^\n]*)/i;
 
+/**
+ * Matches standalone in-band transient stream-interruption banners emitted by `agy`'s internal
+ * recovery loop (`ERROR_MESSAGE` step) before it auto-continues the turn.
+ */
+const IN_BAND_STREAM_INTERRUPTED_RE =
+  /^\s*⚠\s*The stream was interrupted\.\s*Please continue the task you were working on\.\s*$/i;
+
+export function isInBandStreamInterruptedNotice(chunkText: string): boolean {
+  return IN_BAND_STREAM_INTERRUPTED_RE.test(chunkText);
+}
+
 export function classifyInBandAgyApiError(chunkText: string): HarnessError | undefined {
   const match = IN_BAND_API_ERROR_RE.exec(chunkText);
   if (!match) return undefined;
@@ -480,6 +491,9 @@ export class AcpWorkerClient {
           const pending = this.#pendingRpcs.get(session.promptId);
           this.#pendingRpcs.delete(session.promptId);
           pending?.reject(upstreamError);
+          return;
+        }
+        if (isInBandStreamInterruptedNotice(update.content.text)) {
           return;
         }
         session.callbacks?.onTextDelta?.(update.content.text);
