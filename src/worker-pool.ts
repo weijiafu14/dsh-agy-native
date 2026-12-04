@@ -583,6 +583,7 @@ export class SessionRuntime {
     try {
       const client = await this.#ensureClient(cfg);
 
+      const isEphemeral = options.purpose === 'ephemeral';
       const pendingIds = this.#endpoint?.getDispatchedCallIds() ?? new Set<string>();
       const syncPlan = planSessionSync({
         messages: options.messages,
@@ -595,7 +596,9 @@ export class SessionRuntime {
         allowResumeFromReplay:
           cfg.resumeSessions &&
           !!options.sessionId &&
-          (options.purpose === undefined || options.purpose === 'compaction'),
+          (options.purpose === undefined ||
+            options.purpose === 'compaction' ||
+            isEphemeral),
         dshSessionId: options.sessionId,
         purpose: options.purpose,
       });
@@ -757,7 +760,7 @@ export class SessionRuntime {
               loadImage: this.#loadImage,
               signal: options.signal,
             });
-            if (resumed && options.purpose !== 'compaction') {
+            if (resumed && options.purpose !== 'compaction' && !isEphemeral) {
               const routing = formatHarnessGuidelines(undefined, routingBridgeToolNames ?? false);
               if (routing) promptParts.unshift({ type: 'text', text: routing });
             }
@@ -908,8 +911,10 @@ export class SessionRuntime {
                 }
               : {}),
           };
-          this.#lastToolsFingerprint = toolsFp;
-          this.#lastHistoryPrefixDigest = historyPrefixDigest;
+          if (!isEphemeral) {
+            this.#lastToolsFingerprint = toolsFp;
+            this.#lastHistoryPrefixDigest = historyPrefixDigest;
+          }
           return { response: meta };
         };
 
@@ -1170,7 +1175,11 @@ export class SessionRuntime {
         detachBatch();
         queue.close();
         if (this.#activeAcpSessionId) client.setStreamCallbacks(this.#activeAcpSessionId);
-        if (!delivered || options.purpose === 'compaction') {
+        if (
+          !delivered ||
+          options.purpose === 'compaction' ||
+          (isEphemeral && (syncPlan.kind === 'cold-full-replay' || this.hasPendingToolTurn))
+        ) {
           endpoint.dispose();
           this.#endpoint = undefined;
           await this.#abortInFlightTurn(true);
@@ -1379,9 +1388,16 @@ export class AgyWorkerPool {
   async *stream(options: GenerateOptions<string>): AsyncGenerator<StreamChunk> {
     if (options.signal?.aborted) throw options.signal.reason;
     await this.ensureCatalogLoaded();
+    const existingSlot = options.sessionId
+      ? this.#sessions.get(String(options.sessionId))
+      : undefined;
     const usesConversationSession =
       Boolean(options.sessionId) &&
-      (options.purpose === undefined || options.purpose === 'compaction');
+      (options.purpose === undefined ||
+        options.purpose === 'compaction' ||
+        (options.purpose === 'ephemeral' &&
+          !existingSlot?.hasPendingToolTurn &&
+          !(existingSlot && this.#locks.has(existingSlot))));
     let key: string | symbol = usesConversationSession
       ? String(options.sessionId)
       : Symbol('request');

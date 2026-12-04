@@ -1612,3 +1612,123 @@ test('Bug 2 regression: in-place SQLite tail repair preserves KV cache on abort 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('purpose="ephemeral" reuses warm ACP session KV cache without invalidating subsequent main-session turns', { timeout: 10000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ephemeral-test-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    const mainHistory = [
+      { id: 'u-eph-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT Main turn 1' }], source: { kind: 'user' } },
+    ];
+
+    // Main turn 1 establishes the warm ACP session
+    const t1Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        reasoningEffort: 'high',
+        sessionId: 'dsh-ephemeral-1',
+        messages: mainHistory,
+        tools,
+      }),
+    );
+    const t1Finish = t1Chunks.find((c) => c.type === 'finish');
+    assert.equal(t1Finish.reason.kind, 'stop');
+    const warmSessionId = t1Finish.replayState.response.acpSessionId;
+    const t1Blocks = t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
+
+    mainHistory.push({
+      id: 'a-eph-1',
+      role: 'assistant',
+      content: t1Blocks,
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    });
+
+    // Ephemeral call #1 (e.g. voice draft edit) reuses the exact same warm ACP session incrementally
+    const eph1Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        reasoningEffort: 'medium',
+        sessionId: 'dsh-ephemeral-1',
+        purpose: 'ephemeral',
+        messages: [
+          ...mainHistory,
+          { id: 'eph-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT Ephemeral edit 1' }], source: { kind: 'whisper-voice-edit' } },
+        ],
+        tools,
+      }),
+    );
+    const eph1Finish = eph1Chunks.find((c) => c.type === 'finish');
+    assert.equal(eph1Finish.reason.kind, 'stop');
+    assert.equal(eph1Finish.replayState.response.acpSessionId, warmSessionId);
+    const eph1Text = eph1Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.match(eph1Text, new RegExp(`Session=${warmSessionId} Turn=2`));
+    assert.match(eph1Text, /Ephemeral edit 1/);
+    assert.doesNotMatch(eph1Text, /Main turn 1/);
+
+    // Ephemeral call #2 simulates raw session.deriveMessages() diverging from Context OS agent/pre-step
+    // (different earlier prefix text) and must STILL hit warm-incremental on warmSessionId!
+    const rawDivergedHistory = [
+      { id: 'u-eph-1', role: 'user', content: [{ type: 'text', text: 'UNOFFLOADED RAW DERIVE MESSAGES PREFIX' }], source: { kind: 'user' } },
+      mainHistory[1],
+    ];
+    const eph2Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        reasoningEffort: 'high',
+        sessionId: 'dsh-ephemeral-1',
+        purpose: 'ephemeral',
+        messages: [
+          ...rawDivergedHistory,
+          { id: 'eph-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT Ephemeral edit 2' }], source: { kind: 'whisper-voice-edit' } },
+        ],
+        tools,
+      }),
+    );
+    const eph2Finish = eph2Chunks.find((c) => c.type === 'finish');
+    assert.equal(eph2Finish.reason.kind, 'stop');
+    assert.equal(eph2Finish.replayState.response.acpSessionId, warmSessionId);
+    const eph2Text = eph2Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.match(eph2Text, new RegExp(`Session=${warmSessionId} Turn=3`));
+
+    // Main turn 2 (which does NOT contain eph-1/eph-2 in DSH's log) must STILL hit warm-incremental on warmSessionId!
+    const t2Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        reasoningEffort: 'high',
+        sessionId: 'dsh-ephemeral-1',
+        messages: [
+          ...mainHistory,
+          { id: 'u-eph-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT Main turn 2 after edits' }], source: { kind: 'user' } },
+        ],
+        tools,
+      }),
+    );
+    const t2Finish = t2Chunks.find((c) => c.type === 'finish');
+    assert.equal(t2Finish.reason.kind, 'stop');
+    assert.equal(
+      t2Finish.replayState.response.acpSessionId,
+      warmSessionId,
+      'Main turn after ephemeral voice edits must stay on the exact same warm ACP session without cold rebuild',
+    );
+    const t2Text = t2Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.match(t2Text, new RegExp(`Session=${warmSessionId} Turn=4`));
+    assert.match(t2Text, /Main turn 2 after edits/);
+    assert.doesNotMatch(t2Text, /Main turn 1/);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});

@@ -766,6 +766,53 @@ export function planSessionSync(opts: {
     }
   }
 
+  // Ephemeral side-channel queries (`purpose: 'ephemeral'`, e.g., voice draft editing):
+  // Callers read `session.deriveMessages()` directly without running `agent/pre-step` hooks
+  // (such as Context OS offloading), so the raw prefix digest can differ from the projected
+  // digest even though the live or persisted ACP session already holds the full history and
+  // warm KV cache. Always reuse the warm (or resumable) ACP session incrementally and send
+  // ONLY the trailing ephemeral user prompt.
+  if (
+    opts.purpose === 'ephemeral' &&
+    messages.length >= 2 &&
+    messages[messages.length - 1]!.role === 'user' &&
+    pendingToolCallIds.size === 0
+  ) {
+    const ephemeralMsg = messages[messages.length - 1]!;
+    let anchorReplay: AgyReplayMetadata | undefined;
+    for (let i = messages.length - 2; i >= 0; i--) {
+      const meta = extractReplayMetadata(messages[i]!);
+      if (meta) {
+        if (!opts.activeAcpSessionId || meta.acpSessionId === opts.activeAcpSessionId) {
+          anchorReplay = meta;
+          break;
+        }
+      }
+    }
+    const priorSystemPrompt = extractSystemPrompt(
+      messages,
+      opts.explicitSystem,
+      messages.length - 1,
+    );
+    if (opts.activeAcpSessionId) {
+      return {
+        kind: 'warm-incremental',
+        tailMessages: [ephemeralMsg],
+        priorSystemPrompt,
+      };
+    }
+    const sameOrLegacyDshSession =
+      !anchorReplay?.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
+    if (opts.allowResumeFromReplay && anchorReplay?.acpSessionId && sameOrLegacyDshSession) {
+      return {
+        kind: 'resume-incremental',
+        resumeAcpSessionId: anchorReplay.acpSessionId,
+        tailMessages: [ephemeralMsg],
+        priorSystemPrompt,
+      };
+    }
+  }
+
   // 1. Mid-turn suspended MCP tool calls: match dispatched ToolResultMessages by toolCallId
   if (pendingToolCallIds.size > 0 && opts.activeAcpSessionId) {
     const resultByCallId = new Map<string, ToolResultMessage>();
