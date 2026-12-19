@@ -2,6 +2,8 @@ import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { AcpWorkerClient } from './acp-client.js';
 import { checkAgyStateDirectory, probeAgyVersion, resolveAgyBinary } from './binary.js';
 import { buildCatalogEntries } from './catalog.js';
+import { DEFAULT_STARTUP_TIMEOUT_MS } from './config.js';
+import { cleanupDisposableAgySessionDb } from './trajectory-db.js';
 import type { AgyDoctorReport } from './types.js';
 
 /**
@@ -46,12 +48,14 @@ export async function runAgyDoctor(opts?: {
 
   const client = new AcpWorkerClient({
     agyPath,
-    startupTimeoutMs: opts?.startupTimeoutMs ?? 20_000,
+    startupTimeoutMs: opts?.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
   });
 
+  let probeSessionId: string | undefined;
   try {
     const caps = await client.start();
     const session = await client.createSession({});
+    probeSessionId = session.sessionId;
     await client.closeSession(session.sessionId);
 
     const entries = buildCatalogEntries(session.availableModels);
@@ -97,5 +101,8 @@ export async function runAgyDoctor(opts?: {
     };
   } finally {
     await client.dispose();
+    if (probeSessionId) {
+      await cleanupDisposableAgySessionDb(probeSessionId).catch(() => {});
+    }
   }
 }

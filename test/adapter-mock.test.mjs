@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AgyAcpAdapter, AgyModelCatalog, AgyWorkerSlot, LoopbackMcpBridge, resolveAgyAcpConfig } from '../dist/core.js';
+import { AgyAcpAdapter, AgyModelCatalog, AgyWorkerSlot, LoopbackMcpBridge, resolveAgyAcpConfig, runAgyDoctor } from '../dist/core.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
@@ -1794,5 +1794,1117 @@ test('purpose="ephemeral" reuses warm ACP session KV cache without invalidating 
   } finally {
     await adapter.dispose();
     fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('AGY silent CHECKPOINT invalidates the diverged ACP session so the next turn rebuilds from DSH authority', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-checkpoint-diverge-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const debugs = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: {
+      warn: (...args) => warnings.push(args.join(' ')),
+      debug: (...args) => debugs.push(args.join(' ')),
+    },
+  });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    const u1 = { id: 'u-cp-1', role: 'user', content: [{ type: 'text', text: 'SET_HIGH_BASELINE remember SECRET-CP-1' }], source: { kind: 'user' } };
+    const t1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-cp-diverge',
+      messages: [u1],
+      tools,
+    }));
+    const t1Finish = t1Chunks.find((c) => c.type === 'finish');
+    const origSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-cp-1',
+      role: 'assistant',
+      content: t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+
+    // Turn 2: AGY silently drops prompt 40k -> 10k (internal CHECKPOINT). Turn 2 finishes cleanly.
+    const u2 = { id: 'u-cp-2', role: 'user', content: [{ type: 'text', text: 'TRIGGER_AGY_CHECKPOINT' }], source: { kind: 'user' } };
+    const t2Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-cp-diverge',
+      messages: [u1, a1, u2],
+      tools,
+    }));
+    const t2Finish = t2Chunks.find((c) => c.type === 'finish');
+    assert.equal(t2Finish.reason.kind, 'stop');
+    assert.equal(t2Finish.replayState.response.acpSessionId, origSid);
+    assert.ok(
+      warnings.some((w) => w.includes('agy_checkpoint_diverged')),
+      `Expected agy_checkpoint_diverged warning, got: ${JSON.stringify(warnings)}`,
+    );
+
+    const a2 = {
+      id: 'a-cp-2',
+      role: 'assistant',
+      content: t2Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t2Finish.replayState },
+    };
+
+    // Turn 3: Must NOT warm-reuse or session/load the diverged ACP session; must rebuild fresh from DSH truth.
+    const u3 = { id: 'u-cp-3', role: 'user', content: [{ type: 'text', text: 'INSPECT_DB_TRAJECTORY follow up after silent checkpoint' }], source: { kind: 'user' } };
+    const t3Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-cp-diverge',
+      messages: [u1, a1, u2, a2, u3],
+      tools,
+    }));
+    const t3Finish = t3Chunks.find((c) => c.type === 'finish');
+    assert.notEqual(
+      t3Finish.replayState.response.acpSessionId,
+      origSid,
+      'Turn following an AGY silent CHECKPOINT must rebuild a fresh ACP session instead of reusing the diverged one',
+    );
+    assert.ok(debugs.length >= 3, 'Expected structured debug logs for turns');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('rejected/uncommitted purpose="compaction" invalidates consumed ACP session so next main turn does not resume polluted DB', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-compaction-reject-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: {
+      warn: (...args) => warnings.push(args.join(' ')),
+    },
+  });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    const u1 = { id: 'u-cr-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT initial main turn' }], source: { kind: 'user' } };
+    const t1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-comp-reject',
+      messages: [u1],
+      tools,
+    }));
+    const t1Finish = t1Chunks.find((c) => c.type === 'finish');
+    const warmSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-cr-1',
+      role: 'assistant',
+      content: t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+
+    // DSH invokes purpose="compaction" which reuses warmSid and appends compaction prompt/summary into warmSid's DB.
+    const compChunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-comp-reject',
+      purpose: 'compaction',
+      messages: [
+        u1,
+        a1,
+        { role: 'user', content: [{ type: 'text', text: 'Summarize the conversation so far.' }] },
+      ],
+      tools,
+    }));
+    const compFinish = compChunks.find((c) => c.type === 'finish');
+    assert.equal(compFinish.replayState.response.acpSessionId, warmSid);
+
+    // Simulate DSH rejecting the compaction summary (prefix unchanged, anchor still points to warmSid!).
+    const u2 = { id: 'u-cr-2', role: 'user', content: [{ type: 'text', text: 'INSPECT_DB_TRAJECTORY next main turn after rejected compaction' }], source: { kind: 'user' } };
+    const t2Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-comp-reject',
+      messages: [u1, a1, u2],
+      tools,
+    }));
+    const t2Finish = t2Chunks.find((c) => c.type === 'finish');
+    assert.notEqual(
+      t2Finish.replayState.response.acpSessionId,
+      warmSid,
+      'Next main turn after a rejected compaction must NOT resume the compaction-polluted ACP session',
+    );
+    assert.ok(
+      warnings.some((w) => w.includes('compaction_session_consumed')),
+      `Expected compaction_session_consumed warning, got: ${JSON.stringify(warnings)}`,
+    );
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('SQLite trajectory load failure falls back losslessly to pure ACP replay when within budget, and fails loudly when oversized', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sqlite-fallback-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: {
+      warn: (...args) => warnings.push(args.join(' ')),
+    },
+  });
+
+  const prevFail = process.env.FAKE_AGY_FAIL_HYDRATED_LOAD;
+  process.env.FAKE_AGY_FAIL_HYDRATED_LOAD = '1';
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    // Case 1: Compacted/normal multi-turn history (< 150KB) survives schema mismatch via lossless pure-ACP replay
+    const compactHistory = [
+      { id: 'u-fb-1', role: 'user', content: [{ type: 'text', text: 'Checkpoint summary: SECRET_FALLBACK_7788' }], source: { kind: 'user' } },
+      { id: 'a-fb-1', role: 'assistant', content: [{ type: 'text', text: 'Understood checkpoint.' }] },
+      { id: 'u-fb-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT continue after sqlite schema mismatch' }], source: { kind: 'user' } },
+    ];
+    const fbChunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-fb-small',
+      messages: compactHistory,
+      tools,
+    }));
+    const fbFinish = fbChunks.find((c) => c.type === 'finish');
+    assert.equal(fbFinish.reason.kind, 'stop');
+    const fbText = fbChunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.match(fbText, /SECRET_FALLBACK_7788/, 'Fallback replay must preserve prior checkpoint history');
+    assert.match(fbText, /continue after sqlite schema mismatch/, 'Fallback replay must preserve live user input');
+    assert.ok(
+      warnings.some((w) => w.includes('sqlite_rebuild_fallback')),
+      `Expected sqlite_rebuild_fallback warning, got: ${JSON.stringify(warnings)}`,
+    );
+
+    // Case 2: Oversized history (> 150KB) must still fail loudly instead of silently truncating user history
+    const hugeDump = 'OVERSIZED_HISTORY_LINE_0123456789\n'.repeat(6_000); // ~204KB
+    const hugeHistory = [
+      { id: 'u-fb-big-1', role: 'user', content: [{ type: 'text', text: hugeDump }], source: { kind: 'user' } },
+      { id: 'a-fb-big-1', role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] },
+      { id: 'u-fb-big-2', role: 'user', content: [{ type: 'text', text: 'Next question' }], source: { kind: 'user' } },
+    ];
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-fb-huge',
+        messages: hugeHistory,
+        tools,
+      })),
+      /Cannot rebuild multi-turn history/,
+    );
+  } finally {
+    if (prevFail === undefined) delete process.env.FAKE_AGY_FAIL_HYDRATED_LOAD;
+    else process.env.FAKE_AGY_FAIL_HYDRATED_LOAD = prevFail;
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Boundary 1: cross-process resumed session detects 0-tool AGY silent CHECKPOINT and invalidates diverged session', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-resume-cp-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const adapter1 = new AgyAcpAdapter({ getConfig: () => cfg });
+  const warnings = [];
+  const adapter2 = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    // Process 1 establishes 40k baseline and exits
+    const u1 = { id: 'u-rcp-1', role: 'user', content: [{ type: 'text', text: 'SET_HIGH_BASELINE cross process' }], source: { kind: 'user' } };
+    const t1Chunks = await collectChunks(adapter1.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-resume-cp',
+      messages: [u1],
+      tools,
+    }));
+    const t1Finish = t1Chunks.find((c) => c.type === 'finish');
+    const origSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-rcp-1',
+      role: 'assistant',
+      content: t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    await adapter1.dispose();
+
+    // Process 2 (fresh memory, #cachedPromptBaseline=0!) resumes origSid via session/load and hits silent CHECKPOINT (40k -> 10k)
+    const u2 = { id: 'u-rcp-2', role: 'user', content: [{ type: 'text', text: 'TRIGGER_AGY_CHECKPOINT' }], source: { kind: 'user' } };
+    const t2Chunks = await collectChunks(adapter2.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-resume-cp',
+      messages: [u1, a1, u2],
+      tools,
+    }));
+    const t2Finish = t2Chunks.find((c) => c.type === 'finish');
+    assert.equal(t2Finish.replayState.response.acpSessionId, origSid);
+    assert.ok(
+      warnings.some((w) => w.includes('agy_checkpoint_diverged')),
+      `Resumed cross-process session must detect silent CHECKPOINT after restoring anchor baseline; warnings=${JSON.stringify(warnings)}`,
+    );
+
+    const a2 = {
+      id: 'a-rcp-2',
+      role: 'assistant',
+      content: t2Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t2Finish.replayState },
+    };
+    // Turn 3 must NOT reuse or resume origSid
+    const u3 = { id: 'u-rcp-3', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT after resumed checkpoint' }], source: { kind: 'user' } };
+    const t3Chunks = await collectChunks(adapter2.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      sessionId: 'dsh-resume-cp',
+      messages: [u1, a1, u2, a2, u3],
+      tools,
+    }));
+    const t3Finish = t3Chunks.find((c) => c.type === 'finish');
+    assert.notEqual(t3Finish.replayState.response.acpSessionId, origSid);
+  } finally {
+    await adapter1.dispose();
+    await adapter2.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Boundary 2: mid-tool AGY silent CHECKPOINT invalidates session on both normal completion and mid-tool abort', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-midtool-cp-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    // Case 2A: Mid-tool CHECKPOINT + normal Step 2 completion -> Turn 3 rebuilds fresh
+    const u1 = { id: 'u-mt-1', role: 'user', content: [{ type: 'text', text: 'SET_HIGH_BASELINE' }], source: { kind: 'user' } };
+    const t1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-ok', messages: [u1], tools,
+    }));
+    const t1Finish = t1Chunks.find((c) => c.type === 'finish');
+    const origSidA = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-mt-1', role: 'assistant',
+      content: t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+
+    const u2 = { id: 'u-mt-2', role: 'user', content: [{ type: 'text', text: 'CALL_TOOL_AFTER_CHECKPOINT' }], source: { kind: 'user' } };
+    const s1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-ok', messages: [u1, a1, u2], tools,
+    }));
+    const s1Finish = s1Chunks.find((c) => c.type === 'finish');
+    assert.equal(s1Finish.reason.kind, 'tool-calls');
+    const tcBlock = s1Chunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block;
+    const a2Tool = {
+      id: 'a-mt-2', role: 'assistant', content: [tcBlock],
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s1Finish.replayState },
+    };
+    const tr2 = { id: 'tr-mt-2', role: 'tool', toolCallId: tcBlock.id, content: [{ type: 'text', text: 'TOOL_VAL' }], source: { kind: 'tool' } };
+    const s2Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-ok', messages: [u1, a1, u2, a2Tool, tr2], tools,
+    }));
+    const s2Finish = s2Chunks.find((c) => c.type === 'finish');
+    assert.equal(s2Finish.reason.kind, 'stop');
+    assert.equal(s2Finish.replayState.response.acpSessionId, origSidA);
+    const s2Text = s2Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.equal(s2Text, 'ToolAfterCheckpoint=TOOL_VAL');
+    const a2Final = {
+      id: 'a-mt-2f', role: 'assistant', content: [{ type: 'text', text: s2Text }],
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s2Finish.replayState },
+    };
+
+    const u3 = { id: 'u-mt-3', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT turn 3' }], source: { kind: 'user' } };
+    const t3Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-ok', messages: [u1, a1, u2, a2Tool, tr2, a2Final, u3], tools,
+    }));
+    assert.notEqual(
+      t3Chunks.find((c) => c.type === 'finish').replayState.response.acpSessionId,
+      origSidA,
+      'Turn 3 after mid-tool silent CHECKPOINT must rebuild fresh session',
+    );
+
+    // Case 2B: Mid-tool CHECKPOINT on Step 1, then user aborts/rewinds without returning the suspended tool result -> must STILL invalidate!
+    const ub1 = { id: 'u-mtb-1', role: 'user', content: [{ type: 'text', text: 'SET_HIGH_BASELINE' }], source: { kind: 'user' } };
+    const tb1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-abort', messages: [ub1], tools,
+    }));
+    const tb1Finish = tb1Chunks.find((c) => c.type === 'finish');
+    const origSidB = tb1Finish.replayState.response.acpSessionId;
+    const ab1 = {
+      id: 'a-mtb-1', role: 'assistant',
+      content: tb1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: tb1Finish.replayState },
+    };
+    const ub2 = { id: 'u-mtb-2', role: 'user', content: [{ type: 'text', text: 'CALL_TOOL_AFTER_CHECKPOINT' }], source: { kind: 'user' } };
+    const sb1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-abort', messages: [ub1, ab1, ub2], tools,
+    }));
+    const sb1Finish = sb1Chunks.find((c) => c.type === 'finish');
+    const tcb = sb1Chunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block;
+    const ab2Tool = {
+      id: 'a-mtb-2', role: 'assistant', content: [tcb],
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: sb1Finish.replayState },
+    };
+    // Simulate Step 2 aborting mid-flight BEFORE prompt-done (real in-flight cancel)
+    const trbSlow = { id: 'tr-mtb-2', role: 'tool', toolCallId: tcb.id, content: [{ type: 'text', text: 'SLOW_AFTER_CP' }], source: { kind: 'tool' } };
+    const acStep2 = new AbortController();
+    setTimeout(() => acStep2.abort(new Error('Aborted mid-flight during Step 2')), 30);
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-abort',
+        messages: [ub1, ab1, ub2, ab2Tool, trbSlow],
+        tools, signal: acStep2.signal,
+      })),
+      /Aborted mid-flight during Step 2/,
+    );
+    // Subsequent fresh user turn after mid-flight Step 2 abort must NOT resume diverged origSidB
+    const ub3 = { id: 'u-mtb-3', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT new user turn after aborted checkpoint tool' }], source: { kind: 'user' } };
+    const tb3Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mt-abort', messages: [ub1, ab1, ub2, ab2Tool, trbSlow, ub3], tools,
+    }));
+    assert.notEqual(
+      tb3Chunks.find((c) => c.type === 'finish').replayState.response.acpSessionId,
+      origSidB,
+      'Aborted mid-tool silent CHECKPOINT must not resume the diverged session on the next user turn',
+    );
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Boundary 3: SQLite schema corruption fallback supports parallel MCP tool calls, live images, and slash quoting', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-corrupt-schema-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 25,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    loadImage: async (ref) => ({
+      base64: Buffer.from(`IMG:${ref.attachmentId}`).toString('base64'),
+      mimeType: ref.mediaType,
+    }),
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+
+  const prevCorrupt = process.env.FAKE_AGY_CORRUPT_SCHEMA;
+  process.env.FAKE_AGY_CORRUPT_SCHEMA = '1';
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+      { name: 'get_right', description: 'Right', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    // Hydrate throws SQLiteError ("no such table: steps") -> fallback must wire new endpoint so MCP tools work!
+    const history = [
+      { id: 'u-cs-1', role: 'user', content: [{ type: 'text', text: 'Prior note mentioning /compact and /plan' }], source: { kind: 'user' } },
+      { id: 'a-cs-1', role: 'assistant', content: [{ type: 'text', text: 'Noted prior turn.' }] },
+      {
+        id: 'u-cs-2',
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Please CALL_FALLBACK_PARALLEL_TOOLS now' },
+          { type: 'image', attachment: { attachmentId: 'img-fb-1', mediaType: 'image/png', width: 10, height: 10 } },
+        ],
+        source: { kind: 'user' },
+      },
+    ];
+    const s1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-cs-tools', messages: history, tools,
+    }));
+    const s1Finish = s1Chunks.find((c) => c.type === 'finish');
+    assert.equal(s1Finish.reason.kind, 'tool-calls', 'Fallback session must dispatch parallel MCP tool calls cleanly');
+    const toolBlocks = s1Chunks.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block);
+    assert.equal(toolBlocks.length, 2);
+
+    const a2Tool = {
+      id: 'a-cs-2', role: 'assistant', content: toolBlocks,
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s1Finish.replayState },
+    };
+    const tr1 = { id: 'tr-cs-1', role: 'tool', toolCallId: toolBlocks[0].id, content: [{ type: 'text', text: 'X1' }], source: { kind: 'tool' } };
+    const tr2 = { id: 'tr-cs-2', role: 'tool', toolCallId: toolBlocks[1].id, content: [{ type: 'text', text: 'Y2' }], source: { kind: 'tool' } };
+    const s2Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-cs-tools', messages: [...history, a2Tool, tr1, tr2], tools,
+    }));
+    const s2Text = s2Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.equal(s2Text, 'Combined=X1+Y2 Img=IMG:img-fb-1 QuotedSlash=ok');
+    assert.ok(warnings.some((w) => w.includes('sqlite_rebuild_fallback')));
+  } finally {
+    if (prevCorrupt === undefined) delete process.env.FAKE_AGY_CORRUPT_SCHEMA;
+    else process.env.FAKE_AGY_CORRUPT_SCHEMA = prevCorrupt;
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Boundary 4: aborted purpose="compaction" invalidates session so DSH retry and next main turn never reuse polluted session', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-comp-abort-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    const u1 = { id: 'u-ca-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT base turn' }], source: { kind: 'user' } };
+    const t1Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-comp-abort', messages: [u1], tools,
+    }));
+    const t1Finish = t1Chunks.find((c) => c.type === 'finish');
+    const warmSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-ca-1', role: 'assistant',
+      content: t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+
+    // Abort purpose="compaction" mid-stream
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('Compaction cancelled by user')), 60);
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-comp-abort', purpose: 'compaction',
+        messages: [u1, a1, { role: 'user', content: [{ type: 'text', text: 'SLOW_COMPACTION_FOR_ABORT' }] }],
+        tools, signal: ac.signal,
+      })),
+      /Compaction cancelled by user/,
+    );
+
+    // Retry purpose="compaction" on same messages must NOT reuse aborted warmSid
+    const retryComp = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-comp-abort', purpose: 'compaction',
+      messages: [u1, a1, { role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT retry summary' }] }],
+      tools,
+    }));
+    const retrySid = retryComp.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.notEqual(retrySid, warmSid, 'Compaction retry must not resume an aborted compaction session');
+
+    // Next main turn must NOT reuse either warmSid or retrySid
+    const u2 = { id: 'u-ca-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT main turn' }], source: { kind: 'user' } };
+    const t2Chunks = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-comp-abort', messages: [u1, a1, u2], tools,
+    }));
+    const t2Sid = t2Chunks.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.notEqual(t2Sid, warmSid);
+    assert.notEqual(t2Sid, retrySid);
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Boundary 7: 6 concurrent sessions with interleaved parallel tools, silent CHECKPOINT, aborted compaction, ephemeral overlap, and mid-flight abort stay strictly isolated', { timeout: 20000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-concurrency-stress-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 20,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+
+  const tools = [
+    { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    { name: 'get_right', description: 'Right', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+  ];
+
+  async function runToolSession(dshSessionId, tag) {
+    const u1 = { id: `u-${tag}-1`, role: 'user', content: [{ type: 'text', text: `CALL_PARALLEL_TOOLS for ${tag}` }], source: { kind: 'user' } };
+    const s1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: dshSessionId, messages: [u1], tools,
+    }));
+    const s1Finish = s1.find((c) => c.type === 'finish');
+    assert.equal(s1Finish.reason.kind, 'tool-calls');
+    const tcBlocks = s1.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block);
+    assert.equal(tcBlocks.length, 2);
+    const a1 = {
+      id: `a-${tag}-1`, role: 'assistant', content: tcBlocks,
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s1Finish.replayState },
+    };
+    const tr1 = { id: `tr-${tag}-1`, role: 'tool', toolCallId: tcBlocks[0].id, content: [{ type: 'text', text: `${tag}_L` }], source: { kind: 'tool' } };
+    const tr2 = { id: `tr-${tag}-2`, role: 'tool', toolCallId: tcBlocks[1].id, content: [{ type: 'text', text: `${tag}_R` }], source: { kind: 'tool' } };
+    const s2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: dshSessionId, messages: [u1, a1, tr1, tr2], tools,
+    }));
+    const s2Finish = s2.find((c) => c.type === 'finish');
+    const s2Text = s2.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.equal(s2Text, `Combined=${tag}_L+${tag}_R`);
+    const sid1 = s2Finish.replayState.response.acpSessionId;
+    const a2 = {
+      id: `a-${tag}-2`, role: 'assistant', content: [{ type: 'text', text: s2Text }],
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s2Finish.replayState },
+    };
+
+    // Follow-up warm turn must stay on the EXACT same ACP session despite sibling invalidations/aborts!
+    const u2 = { id: `u-${tag}-2`, role: 'user', content: [{ type: 'text', text: `ECHO_PROMPT warm follow-up ${tag}` }], source: { kind: 'user' } };
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: dshSessionId, messages: [u1, a1, tr1, tr2, a2, u2], tools,
+    }));
+    const t2Finish = t2.find((c) => c.type === 'finish');
+    assert.equal(
+      t2Finish.replayState.response.acpSessionId,
+      sid1,
+      `Healthy concurrent session ${tag} must remain warm on its original ACP session`,
+    );
+    return sid1;
+  }
+
+  async function runSilentCheckpointSession() {
+    const sid = 'dsh-conc-s3-cp';
+    const u1 = { id: 'u-s3-1', role: 'user', content: [{ type: 'text', text: 'SET_HIGH_BASELINE' }], source: { kind: 'user' } };
+    const t1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1], tools,
+    }));
+    const t1Finish = t1.find((c) => c.type === 'finish');
+    const origSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-s3-1', role: 'assistant',
+      content: t1.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    const u2 = { id: 'u-s3-2', role: 'user', content: [{ type: 'text', text: 'TRIGGER_AGY_CHECKPOINT' }], source: { kind: 'user' } };
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1, a1, u2], tools,
+    }));
+    const t2Finish = t2.find((c) => c.type === 'finish');
+    const a2 = {
+      id: 'a-s3-2', role: 'assistant',
+      content: t2.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t2Finish.replayState },
+    };
+    const u3 = { id: 'u-s3-3', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s3 post-checkpoint' }], source: { kind: 'user' } };
+    const t3 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1, a1, u2, a2, u3], tools,
+    }));
+    const newSid = t3.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.notEqual(newSid, origSid, 'S3 must rebuild after silent CHECKPOINT');
+    return newSid;
+  }
+
+  async function runAbortedCompactionSession() {
+    const sid = 'dsh-conc-s4-comp';
+    const u1 = { id: 'u-s4-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s4 base' }], source: { kind: 'user' } };
+    const t1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1], tools,
+    }));
+    const t1Finish = t1.find((c) => c.type === 'finish');
+    const warmSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-s4-1', role: 'assistant',
+      content: t1.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('S4 compaction aborted')), 40);
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, purpose: 'compaction',
+        messages: [u1, a1, { role: 'user', content: [{ type: 'text', text: 'SLOW_COMPACTION_FOR_ABORT' }] }],
+        tools, signal: ac.signal,
+      })),
+      /S4 compaction aborted/,
+    );
+    const u2 = { id: 'u-s4-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s4 recovery' }], source: { kind: 'user' } };
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1, a1, u2], tools,
+    }));
+    const newSid = t2.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.notEqual(newSid, warmSid, 'S4 must rebuild after aborted compaction');
+    return newSid;
+  }
+
+  async function runEphemeralOverlapSession() {
+    const sid = 'dsh-conc-s5-eph';
+    const u1 = { id: 'u-s5-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s5 init' }], source: { kind: 'user' } };
+    const t1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1], tools,
+    }));
+    const t1Finish = t1.find((c) => c.type === 'finish');
+    const warmSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-s5-1', role: 'assistant',
+      content: t1.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    // Fire a main turn AND an overlapping ephemeral query on the SAME sessionId concurrently!
+    const [mainRes, ephRes] = await Promise.all([
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid,
+        messages: [u1, a1, { id: 'u-s5-2', role: 'user', content: [{ type: 'text', text: 'SLOW_COMPACTION_FOR_ABORT' }], source: { kind: 'user' } }],
+        tools,
+      })),
+      (async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return collectChunks(adapter.stream({
+          provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, purpose: 'ephemeral',
+          messages: [u1, a1, { id: 'eph-s5', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s5 ephemeral overlap' }], source: { kind: 'whisper' } }],
+          tools,
+        }));
+      })(),
+    ]);
+    assert.equal(mainRes.find((c) => c.type === 'finish').replayState.response.acpSessionId, warmSid);
+    assert.notEqual(
+      ephRes.find((c) => c.type === 'finish').replayState.response.acpSessionId,
+      warmSid,
+      'Overlapping ephemeral request while main session is locked must isolate onto its own temporary slot',
+    );
+    return warmSid;
+  }
+
+  async function runAbortedMainSession() {
+    const sid = 'dsh-conc-s6-abort';
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('S6 main aborted')), 30);
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid,
+        messages: [{ id: 'u-s6-1', role: 'user', content: [{ type: 'text', text: 'SLOW_COMPACTION_FOR_ABORT' }], source: { kind: 'user' } }],
+        tools, signal: ac.signal,
+      })),
+      /S6 main aborted/,
+    );
+    // Recover cleanly on next turn
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid,
+      messages: [{ id: 'u-s6-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s6 ok' }], source: { kind: 'user' } }],
+      tools,
+    }));
+    const t2Finish = t2.find((c) => c.type === 'finish');
+    assert.equal(t2Finish.reason.kind, 'stop');
+    return t2Finish.replayState.response.acpSessionId;
+  }
+
+  try {
+    const sids = await Promise.all([
+      runToolSession('dsh-conc-s1', 'S1'),
+      runToolSession('dsh-conc-s2', 'S2'),
+      runSilentCheckpointSession(),
+      runAbortedCompactionSession(),
+      runEphemeralOverlapSession(),
+      runAbortedMainSession(),
+    ]);
+    // All 6 concurrent sessions must have completely distinct final ACP session IDs!
+    assert.equal(new Set(sids).size, 6, `All 6 concurrent sessions must keep distinct ACP session IDs, got: ${JSON.stringify(sids)}`);
+    assert.ok(warnings.some((w) => w.includes('agy_checkpoint_diverged')));
+    assert.ok(warnings.some((w) => w.includes('compaction_session_consumed')));
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Fix 1 fault injection: MCP HTTP disconnect during long DSH tool rebuilds trajectory safely instead of warm-incremental', { timeout: 15000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mcp-drop-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Run long build', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+    const u1 = { id: 'u-drop-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT CALL_TOOL_THEN_DROP_MCP' }], source: { kind: 'user' } };
+    const s1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mcp-drop', messages: [u1], tools,
+    }));
+    const s1Finish = s1.find((c) => c.type === 'finish');
+    assert.equal(s1Finish.reason.kind, 'tool-calls');
+    const origSid = s1Finish.replayState.response.acpSessionId;
+    const tc = s1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block;
+
+    // Wait longer than fake-agy's 45ms HTTP abort so agy drops the suspended MCP socket while DSH is "running" the tool
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(
+      warnings.some((w) => w.includes('mcp_tool_call_disconnected')),
+      `Expected mcp_tool_call_disconnected warning, got: ${JSON.stringify(warnings)}`,
+    );
+
+    // DSH finishes the long tool and delivers the real output
+    const a1 = {
+      id: 'a-drop-1', role: 'assistant', content: [tc],
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s1Finish.replayState },
+    };
+    const tr1 = {
+      id: 'tr-drop-1', role: 'tool', toolCallId: tc.id,
+      content: [{ type: 'text', text: 'LONG_BUILD_PASSED_999' }], source: { kind: 'tool' },
+    };
+    const s2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-mcp-drop', messages: [u1, a1, tr1], tools,
+    }));
+    const s2Finish = s2.find((c) => c.type === 'finish');
+    assert.equal(s2Finish.reason.kind, 'stop', 'Recovered turn must complete without re-invoking the tool');
+    assert.notEqual(
+      s2Finish.replayState.response.acpSessionId,
+      origSid,
+      'Must rebuild into a fresh ACP session instead of warm-incremental on the timed-out session',
+    );
+    const s2Text = s2.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.match(s2Text, /LONG_BUILD_PASSED_999/, 'Hydrated SQLite trajectory must contain the real tool result');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Fix 2 fault injection: SharedTransport detaches on UNAUTHENTICATED without killing sibling streaming or tool turns, and ignores 429', { timeout: 20000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-transport-heal-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+
+  const extractPid = (acpSid) => Number(/^fake-sess-(\d+)-/.exec(acpSid)?.[1] ?? 0);
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left tool', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+
+    // 1. Start Session D with a suspended MCP tool call on Client #1 (yields tool-call, stays leased via #inFlightPrompt)
+    const ud1 = { id: 'ud-1', role: 'user', content: [{ type: 'text', text: 'CALL_SLOW_TOOL_FOR_DRAIN' }], source: { kind: 'user' } };
+    const sd1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-drain-tool', messages: [ud1], tools,
+    }));
+    const sd1Finish = sd1.find((c) => c.type === 'finish');
+    assert.equal(sd1Finish.reason.kind, 'tool-calls');
+    const pid1 = extractPid(sd1Finish.replayState.response.acpSessionId);
+    assert.ok(pid1 > 0);
+    const tcD = sd1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block;
+
+    // 2. Start Session B streaming slowly on Client #1 AND concurrently trigger UNAUTHENTICATED on Session A
+    const sessionBPromise = collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-drain-stream',
+      messages: [{ id: 'ub-1', role: 'user', content: [{ type: 'text', text: 'SLOW_STREAM_TEXT' }], source: { kind: 'user' } }],
+      tools,
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-auth-fail',
+        messages: [{ id: 'ua-1', role: 'user', content: [{ type: 'text', text: 'SIMULATE_UNAUTHENTICATED' }], source: { kind: 'user' } }],
+        tools,
+      })),
+      /UNAUTHENTICATED/,
+    );
+    assert.ok(warnings.some((w) => w.includes('transport_recycled')));
+
+    // 3. Session C (brand new turn) MUST spawn Client #2 with a new PID while Client #1 is still serving B and D!
+    const sc = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-fresh-after-recycle',
+      messages: [{ id: 'uc-1', role: 'user', content: [{ type: 'text', text: 'hello on new transport' }], source: { kind: 'user' } }],
+      tools,
+    }));
+    const pid2 = extractPid(sc.find((c) => c.type === 'finish').replayState.response.acpSessionId);
+    assert.ok(pid2 > 0 && pid2 !== pid1, `Expected fresh agy PID after recycle, got pid1=${pid1}, pid2=${pid2}`);
+
+    // 4. Both Session B (in-flight stream) and Session D (suspended tool call) MUST finish cleanly on Client #1!
+    const sb = await sessionBPromise;
+    const sbText = sb.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.match(sbText, new RegExp(`SlowStart=${pid1}:SlowDone=fake-sess-${pid1}-`));
+
+    const ad1 = {
+      id: 'ad-1', role: 'assistant', content: [tcD],
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: sd1Finish.replayState },
+    };
+    const trd1 = { id: 'trd-1', role: 'tool', toolCallId: tcD.id, content: [{ type: 'text', text: 'DRAIN_OK' }], source: { kind: 'tool' } };
+    const sd2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-drain-tool',
+      messages: [ud1, ad1, trd1], tools,
+    }));
+    const sd2Text = sd2.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.equal(sd2Text, `DrainToolPid=${pid1} Result=DRAIN_OK`);
+
+    // 5. After B & D finish, old Client #1 must have drained and exited (no zombie process)
+    let pid1Alive = true;
+    for (let i = 0; i < 30; i++) {
+      try {
+        process.kill(pid1, 0);
+        await new Promise((r) => setTimeout(r, 30));
+      } catch {
+        pid1Alive = false;
+        break;
+      }
+    }
+    assert.equal(pid1Alive, false, `Drained old Client #1 (pid=${pid1}) must exit once all sibling leases finish`);
+
+    // 6. Negative test: 429 quota error must NOT recycle Client #2 (PID stays pid2!)
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-quota-check',
+        messages: [{ id: 'uq-1', role: 'user', content: [{ type: 'text', text: 'SIMULATE_429_QUOTA' }], source: { kind: 'user' } }],
+        tools,
+      })),
+      /RESOURCE_EXHAUSTED/,
+    );
+    const sc2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-fresh-after-recycle-2',
+      messages: [{ id: 'uc-2', role: 'user', content: [{ type: 'text', text: 'check same pid' }], source: { kind: 'user' } }],
+      tools,
+    }));
+    const pidAfter429 = extractPid(sc2.find((c) => c.type === 'finish').replayState.response.acpSessionId);
+    assert.equal(pidAfter429, pid2, '429 quota error must NOT recycle SharedTransport');
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('Fix 3 ownership guard: cleans up probe/doctor/unkeyed/compaction DBs while strictly preserving durable and reused-ephemeral DBs', { timeout: 15000 }, async () => {
+  const isolatedState = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-db-ownership-'));
+  const convDir = path.join(isolatedState, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const externalDb = path.join(convDir, 'external-antigravity-app.db');
+  const summariesDb = path.join(isolatedState, 'conversation_summaries.db');
+  fs.writeFileSync(externalDb, 'external-app-owned');
+  fs.writeFileSync(summariesDb, 'agy-owned-summaries');
+
+  const prevState = process.env.AGY_STATE_DIR;
+  process.env.AGY_STATE_DIR = isolatedState;
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-db-ownership-cache-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 10,
+    cacheDir: tmpCache,
+  });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+
+  const listConvDbs = () => fs.readdirSync(convDir).filter((f) => f.endsWith('.db')).sort();
+
+  try {
+    // 1. doctor probe must leave ZERO leftover probe DB
+    const report = await runAgyDoctor({ agyPath: FAKE_AGY_PATH, startupTimeoutMs: 10_000 });
+    assert.equal(report.ok, true);
+    assert.deepEqual(listConvDbs(), ['external-antigravity-app.db']);
+
+    // 2. Main durable conversation creates mainSid.db -> MUST survive!
+    const u1 = { id: 'u-own-1', role: 'user', content: [{ type: 'text', text: 'Durable main turn 1' }], source: { kind: 'user' } };
+    const t1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-durable-1', messages: [u1],
+    }));
+    const t1Finish = t1.find((c) => c.type === 'finish');
+    const mainSid = t1Finish.replayState.response.acpSessionId;
+    assert.ok(fs.existsSync(path.join(convDir, `${mainSid}.db`)), 'Durable conversation DB must persist on disk');
+
+    // 3. purpose="ephemeral" reusing idle main conversation -> mainSid.db MUST STILL SURVIVE!
+    const a1 = {
+      id: 'a-own-1', role: 'assistant',
+      content: t1.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    const uEph = { id: 'u-own-eph', role: 'user', content: [{ type: 'text', text: 'Quick ephemeral draft check' }], source: { kind: 'user' } };
+    const tEph = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-durable-1',
+      purpose: 'ephemeral', messages: [u1, a1, uEph],
+    }));
+    assert.equal(tEph.find((c) => c.type === 'finish').replayState.response.acpSessionId, mainSid);
+    assert.ok(
+      fs.existsSync(path.join(convDir, `${mainSid}.db`)),
+      'Reused main conversation DB must NEVER be deleted after purpose="ephemeral"',
+    );
+
+    // 4. Unkeyed aux request (no sessionId, e.g. session-title) -> disposable DB MUST be deleted!
+    const tAux = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon',
+      messages: [{ id: 'u-aux', role: 'user', content: [{ type: 'text', text: 'Generate a 3 word title' }], source: { kind: 'user' } }],
+    }));
+    const auxSid = tAux.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.notEqual(auxSid, mainSid);
+    assert.equal(
+      fs.existsSync(path.join(convDir, `${auxSid}.db`)),
+      false,
+      'Unkeyed one-shot aux session DB must be cleaned up on slot disposal',
+    );
+    assert.ok(fs.existsSync(path.join(convDir, `${mainSid}.db`)), 'Main durable DB still intact after aux cleanup');
+
+    // 5. purpose="compaction" invalidates polluted mainSid -> polluted mainSid.db cleaned up; next turn creates fresh durable DB
+    const uComp = { id: 'u-comp', role: 'user', content: [{ type: 'text', text: 'Summarize the conversation' }], source: { kind: 'user' } };
+    await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-durable-1',
+      purpose: 'compaction', messages: [u1, a1, uComp],
+    }));
+    assert.equal(
+      fs.existsSync(path.join(convDir, `${mainSid}.db`)),
+      false,
+      'Invalidated compaction-consumed session DB must be cleaned up',
+    );
+
+    const tAfterComp = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'dsh-durable-1',
+      messages: [{ id: 'u-post', role: 'user', content: [{ type: 'text', text: 'Continue after compaction' }], source: { kind: 'user' } }],
+    }));
+    const postCompSid = tAfterComp.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.deepEqual(listConvDbs(), ['external-antigravity-app.db', `${postCompSid}.db`].sort());
+    assert.equal(fs.readFileSync(externalDb, 'utf8'), 'external-app-owned');
+    assert.equal(fs.readFileSync(summariesDb, 'utf8'), 'agy-owned-summaries');
+  } finally {
+    await adapter.dispose();
+    if (prevState === undefined) delete process.env.AGY_STATE_DIR;
+    else process.env.AGY_STATE_DIR = prevState;
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+    fs.rmSync(isolatedState, { recursive: true, force: true });
+  }
+});
+
+test('Long-duration soak: 30+ mixed turns across concurrent sessions, compactions, MCP drops, transport recycle, and aux calls leave zero leaked DBs', { timeout: 30000 }, async () => {
+  const isolatedState = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-soak-state-'));
+  const convDir = path.join(isolatedState, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const externalSentinel = path.join(convDir, 'external-keep.db');
+  fs.writeFileSync(externalSentinel, 'keep');
+
+  const prevState = process.env.AGY_STATE_DIR;
+  process.env.AGY_STATE_DIR = isolatedState;
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-soak-cache-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 5,
+    cacheDir: tmpCache,
+  });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+
+  try {
+    const tools = [
+      { name: 'get_left', description: 'Left tool', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    ];
+
+    const activeFinalSids = new Set();
+
+    // Run 3 persistent sessions with 4 turns each (including compaction cycles + unkeyed aux calls)
+    for (let s = 1; s <= 3; s++) {
+      const sid = `soak-sess-${s}`;
+      const history = [];
+      let latestSid = '';
+      for (let round = 1; round <= 4; round++) {
+        const u = { id: `u-${s}-${round}`, role: 'user', content: [{ type: 'text', text: `Soak session ${s} round ${round}` }], source: { kind: 'user' } };
+        history.push(u);
+        const chunks = await collectChunks(adapter.stream({
+          provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: history, tools,
+        }));
+        const fin = chunks.find((c) => c.type === 'finish');
+        latestSid = fin.replayState.response.acpSessionId;
+        history.push({
+          id: `a-${s}-${round}`, role: 'assistant',
+          content: chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
+          source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: fin.replayState },
+        });
+
+        // Interleave an unkeyed aux call (session-title) every round
+        await collectChunks(adapter.stream({
+          provider: 'agy-acp', model: 'gemini-4-carbon',
+          messages: [{ id: `aux-${s}-${round}`, role: 'user', content: [{ type: 'text', text: `Title ${s}-${round}` }], source: { kind: 'user' } }],
+        }));
+
+        // Run compaction on round 2 for each session
+        if (round === 2) {
+          await collectChunks(adapter.stream({
+            provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, purpose: 'compaction',
+            messages: [...history, { id: `comp-${s}`, role: 'user', content: [{ type: 'text', text: 'Compact now' }], source: { kind: 'user' } }],
+          }));
+          history.length = 0;
+          history.push({ id: `sum-${s}`, role: 'user', content: [{ type: 'text', text: `[Compacted summary for ${s}]` }], source: { kind: 'user' } });
+        }
+      }
+      activeFinalSids.add(latestSid);
+    }
+
+    // Trigger a mid-soak transport recycle and verify recovery
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'soak-auth-blip',
+        messages: [{ id: 'u-blip', role: 'user', content: [{ type: 'text', text: 'SIMULATE_UNAUTHENTICATED' }], source: { kind: 'user' } }],
+      })),
+      /UNAUTHENTICATED/,
+    );
+    const recovered = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: 'soak-recovered',
+      messages: [{ id: 'u-rec', role: 'user', content: [{ type: 'text', text: 'Recovered ok' }], source: { kind: 'user' } }],
+    }));
+    activeFinalSids.add(recovered.find((c) => c.type === 'finish').replayState.response.acpSessionId);
+
+    // Check disk DBs: ONLY external sentinel + active durable sessions + failed auth blip (at most 1) should exist;
+    // NONE of the 12 unkeyed aux DBs, 3 compacted DBs, or catalog probe DBs may leak!
+    const remainingDbs = fs.readdirSync(convDir).filter((f) => f.endsWith('.db')).sort();
+    for (const activeSid of activeFinalSids) {
+      assert.ok(remainingDbs.includes(`${activeSid}.db`), `Active durable DB ${activeSid}.db must remain`);
+    }
+    assert.ok(remainingDbs.includes('external-keep.db'), 'External DB must remain untouched');
+    assert.ok(
+      remainingDbs.length <= activeFinalSids.size + 2,
+      `Disposable DBs leaked during soak! Expected <= ${activeFinalSids.size + 2}, found ${remainingDbs.length}: ${JSON.stringify(remainingDbs)}`,
+    );
+  } finally {
+    await adapter.dispose();
+    if (prevState === undefined) delete process.env.AGY_STATE_DIR;
+    else process.env.AGY_STATE_DIR = prevState;
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+    fs.rmSync(isolatedState, { recursive: true, force: true });
   }
 });

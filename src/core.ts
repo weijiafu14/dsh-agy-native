@@ -5,6 +5,7 @@ export {
   type AcpPromptResponse,
   type AcpPromptUsage,
   type AcpSubscriptionTier,
+  type AgyAdapterLogger,
   type AgyDoctorReport,
   type AgyEffortSlug,
   type AgyReplayMetadata,
@@ -54,10 +55,12 @@ export {
 } from './acp-client.js';
 
 export {
+  MAX_LOSSLESS_PROTOCOL_REPLAY_BYTES,
   MAX_USER_INPUT_STEP_BYTES,
   blocksToPlainText,
   buildIncrementalPromptParts,
   buildInitialTurnPromptParts,
+  buildLosslessProtocolReplayParts,
   buildMcpToolResultContent,
   cleanSystemPromptText,
   computeHistoryPrefixDigest,
@@ -77,6 +80,7 @@ export {
   AGY_STEP_TYPE_PLANNER_RESPONSE,
   AGY_STEP_TYPE_USER_INPUT,
   GEMINI_DUMMY_THOUGHT_SIGNATURE,
+  cleanupDisposableAgySessionDb,
   convertDshMessagesToAgySteps,
   hydrateAgyConversationDb,
   plannerPayloadHasToolCalls,
@@ -94,6 +98,7 @@ export {
   IMPLICIT_CACHE_TTL_MS,
   createInFlightTurnUsageState,
   estimateIntermediateStepUsage,
+  isTransportRecycleError,
   mapAcpUsageToDsh,
   reconcileFinalStepUsage,
   type InFlightTurnUsageState,
@@ -105,6 +110,7 @@ export {
   DEFAULT_MAX_CONTEXT_WINDOW,
   DEFAULT_PROVIDER_ID,
   DEFAULT_PROVIDER_NAME,
+  DEFAULT_STARTUP_TIMEOUT_MS,
   resolveAgyAcpConfig,
   unwrapVolatileConfig,
 } from './config.js';
