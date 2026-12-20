@@ -59,7 +59,9 @@ function chooseDefaultEffort(
   efforts: ReadonlyMap<AgyEffortSlug, string>,
   firstSeen: AgyEffortSlug,
 ): AgyEffortSlug {
-  if (familyId.includes('hydrogen') && efforts.has('high')) return 'high';
+  if ((familyId.includes('hydrogen') || familyId.includes('helium')) && efforts.has('high')) {
+    return 'high';
+  }
   if (efforts.has('medium')) return 'medium';
   if (efforts.has(firstSeen)) return firstSeen;
   for (const slug of EFFORT_ORDER) {
@@ -181,6 +183,7 @@ function tierBadge(tier?: AcpSubscriptionTier): LlmModelBadge | undefined {
 export interface AgyModelCatalogOptions {
   cacheDir?: string;
   getMaxContextWindow?: () => number;
+  onChange?: (snapshot: CatalogSnapshot) => void;
 }
 
 /**
@@ -191,9 +194,11 @@ export class AgyModelCatalog {
   readonly #contextWindows = new Map<string, number>();
   readonly #cacheFilePath?: string;
   readonly #getMaxContextWindow: () => number;
+  readonly #onChange?: (snapshot: CatalogSnapshot) => void;
 
   constructor(opts?: string | AgyModelCatalogOptions) {
     const cacheDir = typeof opts === 'string' ? opts : opts?.cacheDir;
+    this.#onChange = typeof opts === 'string' ? undefined : opts?.onChange;
     this.#getMaxContextWindow =
       (typeof opts === 'object' && opts?.getMaxContextWindow) ||
       (() => AGY_PRE_CHECKPOINT_CONTEXT_CAP);
@@ -237,8 +242,14 @@ export class AgyModelCatalog {
       rawModels: [...rawModels],
       entries,
     };
+    const previous = this.#snapshot;
+    const changed =
+      previous === undefined ||
+      JSON.stringify(previous.rawModels) !== JSON.stringify(next.rawModels) ||
+      JSON.stringify(previous.tier) !== JSON.stringify(next.tier);
     this.#snapshot = next;
     this.#saveToDisk(next);
+    if (changed) this.#onChange?.(next);
     return next;
   }
 

@@ -802,6 +802,65 @@ function assistant(chunks) {
   };
 }
 
+test('catalog refresh discovers Gemini Helium from a stale cache and notifies DSH once', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-catalog-refresh-'));
+  const cacheDir = path.join(root, 'cache');
+  const workDir = path.join(root, 'work');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(cacheDir, 'dsh-agy-native-catalog.json'),
+    JSON.stringify({
+      updatedAt: Date.now() - 24 * 60 * 60 * 1000,
+      tier: { name: 'Google AI Ultra', id: 'ultra-tier' },
+      rawModels: [
+        { modelId: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)' },
+        { modelId: 'gemini-4-hydrogen-high', name: 'Gemini Hydrogen (High)' },
+      ],
+    }, null, 2),
+  );
+  fs.writeFileSync(
+    path.join(workDir, 'catalog.json'),
+    JSON.stringify([
+      { modelId: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)' },
+      { modelId: 'gemini-4-hydrogen-high', name: 'Gemini Hydrogen (High)' },
+      { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+      { modelId: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)' },
+      { modelId: 'gemini-helium-medium', name: 'Gemini Helium (Medium)' },
+      { modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' },
+    ]),
+  );
+  const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, cacheDir, workingDirectory: workDir });
+  let catalogUpdates = 0;
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    onCatalogUpdated: () => {
+      catalogUpdates += 1;
+    },
+  });
+  t.after(async () => {
+    await adapter.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const log = () => fs.readFileSync(path.join(workDir, 'rpc.log'), 'utf8');
+
+  const models = await adapter.listModels('agy-acp');
+  assert.ok(models.some((model) => model.id === 'gemini-helium'));
+  assert.equal(catalogUpdates, 1);
+
+  const resolved = await adapter.resolveModel('agy-acp', 'gemini-helium');
+  assert.deepEqual(
+    resolved.reasoning?.efforts.map((effort) => effort.id),
+    ['low', 'medium', 'high', 'xhigh'],
+  );
+  assert.equal(resolved.reasoning?.defaultEffort, 'high');
+
+  const firstProbeCount = log().match(/session\/new/g)?.length ?? 0;
+  assert.equal(firstProbeCount, 1);
+  await adapter.listModels('agy-acp');
+  assert.equal(log().match(/session\/new/g)?.length ?? 0, firstProbeCount);
+});
+
 test('issue #5: fresh, warm and resumed requests use only advertised IDs', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-model-'));
   const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, cacheDir: dir, workingDirectory: dir });

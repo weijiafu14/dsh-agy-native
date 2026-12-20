@@ -41,6 +41,8 @@ import type {
   ResolvedAgyAcpConfig,
 } from './types.js';
 
+const CATALOG_REFRESH_TTL_MS = 30 * 60_000;
+
 type TurnQueueEvent =
   | { kind: 'thought'; text: string }
   | { kind: 'text'; text: string }
@@ -590,7 +592,7 @@ export class SessionRuntime {
     const cfg = this.#getConfig();
     const client = await this.#ensureClient(cfg);
     const caps = await client.start();
-    await this.#ensureCatalog(client, cfg);
+    await this.#ensureCatalog(client, cfg, true);
     this.#scheduleIdleTimer(cfg.idleTtlMs);
     return caps;
   }
@@ -1291,8 +1293,12 @@ export class SessionRuntime {
     return created;
   }
 
-  async #ensureCatalog(client: AcpWorkerClient, cfg: ResolvedAgyAcpConfig): Promise<void> {
-    if (this.#catalog.snapshot?.rawModels.length) return;
+  async #ensureCatalog(
+    client: AcpWorkerClient,
+    cfg: ResolvedAgyAcpConfig,
+    refresh = false,
+  ): Promise<void> {
+    if (!refresh && this.#catalog.snapshot?.rawModels.length) return;
     const probe = await client.createSession({ cwd: cfg.workingDirectory });
     try {
       if (probe.availableModels.length) this.#catalog.update(probe.availableModels, probe.tier);
@@ -1424,14 +1430,31 @@ export class AgyWorkerPool {
   readonly #locks = new Map<SessionRuntime, Promise<void>>();
   readonly #opts: AgyPoolOptions;
   #probe?: Promise<void>;
+  #lastCatalogProbeAt = 0;
 
   constructor(opts: AgyPoolOptions) {
     this.#opts = opts;
   }
 
   async ensureCatalogLoaded(): Promise<void> {
-    if (this.#opts.catalog.snapshot?.rawModels.length) return;
-    return this.#probe ??= this.#probeCatalog().finally(() => { this.#probe = undefined; });
+    if (this.#probe) return this.#probe;
+    const snapshot = this.#opts.catalog.snapshot;
+    const now = Date.now();
+    if (
+      snapshot?.rawModels.length &&
+      this.#lastCatalogProbeAt > 0 &&
+      now - Math.max(snapshot.updatedAt, this.#lastCatalogProbeAt) < CATALOG_REFRESH_TTL_MS
+    ) {
+      return;
+    }
+    this.#probe = this.#probeCatalog()
+      .then(() => {
+        this.#lastCatalogProbeAt = Date.now();
+      })
+      .finally(() => {
+        this.#probe = undefined;
+      });
+    return this.#probe;
   }
 
   async #probeCatalog(): Promise<void> {

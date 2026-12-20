@@ -21,7 +21,7 @@
 - **一级原生工具直连 (`eagerMcpServers`)**：在 `127.0.0.1:0` 启动带 192-bit 随机令牌鉴权的 Streamable-HTTP MCP 反向桥，配合 `enabledTools: []` + `eagerMcpServers: ['dsh']` 关闭 `agy` 内置工具、将 DSH 工具作为一级原生工具直接挂载，彻底告别 `call_mcp_tool` 绕路与 2 KB 截断，并自动清洗 `agy` 注入的 `toolSummary` 字段以兼容严格 Schema。
 - **微批并发工具聚合**：在同一微批窗口（默认 `25ms`）内自动合并多个并发 `tools/call` 请求，一次性生成多条 `ToolCallBlock` 交由 DSH 并行执行。
 - **共享 ACP 连接**：每个对话及辅助请求各用独立的 ACP 会话和经鉴权的 MCP 端点。默认 60 分钟后回收闲置会话。冷回放用文字描述历史图片，把最后一次模型回复或工具结果之后收到的消息全部作为当前输入。
-- **全模型家族、思考档位与多模态支持**：自动发现订阅账号下的全部模型与思考等级（涵盖 `Gemini 4 Neon` 含 `xhigh`、`Gemini 4 Carbon`、`Gemini 4 Argon`、`Gemini 4 Hydrogen` 含 `xhigh`、`Gemini 3.8 Flash`、`Claude Opus 5.5`、`Claude Sonnet 5.5`、`Orchestrator` 等），原生支持 DSH 图片块 (`ImageBlock`) 直传、流式思考块 (`reasoning`) 展示与精确的 `TokenUsage` 拆分统计，且使用 32 MiB JSON-RPC 帧缓冲（无 256 KiB 模型目录溢出或 56 KiB 输入截断限制）。
+- **全模型家族、思考档位与多模态支持**：自动发现订阅账号下的全部模型与思考等级（涵盖 `Gemini 4 Neon` 含 `xhigh`、`Gemini 4 Carbon`、`Gemini 4 Argon`、`Gemini Helium` 含 `xhigh`、`Gemini 4 Hydrogen` 含 `xhigh`、`Gemini 3.8 Flash`、`Claude Opus 5.5`、`Claude Sonnet 5.5`、`Orchestrator` 等），原生支持 DSH 图片块 (`ImageBlock`) 直传、流式思考块 (`reasoning`) 展示与精确的 `TokenUsage` 拆分统计，且使用 32 MiB JSON-RPC 帧缓冲（无 256 KiB 模型目录溢出或 56 KiB 输入截断限制）。
 
 ![dsh-agy-native 整体技术架构图](https://raw.githubusercontent.com/weijiafu14/dsh-agy-native/main/docs/architecture-overview.png)
 
@@ -65,7 +65,9 @@ npm pack
 dsh plugin --profile web add -w ./dsh-agy-native-0.2.2.tgz
 ```
 
-安装后在 DSH 模型选择器中选择 **Antigravity (Google AI Ultra / Pro)**，即可自由切换模型（如 `Gemini 4 Carbon`、`Gemini 4 Hydrogen`）及推理档位（`Low` / `Medium` / `High` / `XHigh`）。
+安装后在 DSH 模型选择器中选择 **Antigravity (Google AI Ultra / Pro)**，即可自由切换模型（如 `Gemini 4 Carbon`、`Gemini Helium`、`Gemini 4 Hydrogen`）及推理档位（`Low` / `Medium` / `High` / `XHigh`）。
+
+插件会在启动时以及 30 分钟 TTL 到期后重新探测 `agy acp` 模型目录，并通过 `llm/models-updated` 通知 DSH 刷新。`Gemini Helium` 等新模型无需清理 `~/.dsh/cache` 或重启 DSH 即可出现。
 
 ---
 

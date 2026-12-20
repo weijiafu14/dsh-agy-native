@@ -62,6 +62,10 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
   const adapter = new AgyAcpAdapter({
     getConfig: settings,
     loadImage,
+    onCatalogUpdated: () => {
+      if (disposed) return;
+      ctx.emit('llm/models-updated', initial.providerId);
+    },
     onCatalogError: (err) => {
       if (disposed) return;
       if (err !== lastError) {

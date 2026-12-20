@@ -91,7 +91,7 @@ test('resolveAgyBinary validates explicit path and rejects missing binary', () =
   );
 });
 
-test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cache', () => {
+test('AgyModelCatalog groups families, supports Hydrogen and Helium xhigh, and persists cache', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cat-test-'));
   try {
     const rawModels = [
@@ -104,12 +104,16 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
       { modelId: 'gemini-4-hydrogen-extra', name: 'Gemini 4 Hydrogen (Extra)' },
       { modelId: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)' },
       { modelId: 'gemini-4-hydrogen-low', name: 'Gemini 4 Hydrogen (Low)' },
+      { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+      { modelId: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)' },
+      { modelId: 'gemini-helium-medium', name: 'Gemini Helium (Medium)' },
+      { modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' },
       { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
       { modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
     ];
 
     const entries = buildCatalogEntries(rawModels);
-    assert.equal(entries.length, 4);
+    assert.equal(entries.length, 5);
 
     const hydrogen = entries.find((e) => e.id === 'gemini-4-hydrogen');
     assert.ok(hydrogen);
@@ -117,12 +121,27 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
     assert.deepEqual([...hydrogen.effortToRawModelId.keys()], ['low', 'medium', 'high', 'extra', 'xhigh', 'max']);
     assert.equal(hydrogen.defaultEffort, 'high');
 
-    const catalog = new AgyModelCatalog(tmpDir);
+    const helium = entries.find((e) => e.id === 'gemini-helium');
+    assert.ok(helium);
+    assert.equal(helium.name, 'Gemini Helium');
+    assert.deepEqual([...helium.effortToRawModelId.keys()], ['low', 'medium', 'high', 'xhigh']);
+    assert.equal(helium.defaultEffort, 'high');
+
+    let catalogChanges = 0;
+    const catalog = new AgyModelCatalog({
+      cacheDir: tmpDir,
+      onChange: () => {
+        catalogChanges += 1;
+      },
+    });
     // Before catalog is populated, do not blindly synthesize `${model}-${effort}` suffixes.
     assert.equal(catalog.resolveRawModelId('gemini-4-carbon', 'medium'), 'gemini-4-carbon');
     assert.equal(catalog.resolveRawModelId('gemini-pro-orchestrator', 'medium'), 'gemini-pro-orchestrator');
 
     catalog.update(rawModels, { name: 'Google AI Ultra', id: 'ultra' });
+    assert.equal(catalogChanges, 1);
+    catalog.update(rawModels, { name: 'Google AI Ultra', id: 'ultra' });
+    assert.equal(catalogChanges, 1);
 
     assert.equal(catalog.resolveRawModelId('gemini-4-hydrogen', 'xhigh'), 'gemini-4-hydrogen-xhigh');
     assert.equal(catalog.resolveRawModelId('gemini-4-hydrogen', 'max'), 'gemini-4-hydrogen-max');
@@ -130,6 +149,7 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
     assert.equal(catalog.resolveRawModelId('gemini-4-carbon'), 'gemini-4-carbon-medium');
     assert.equal(catalog.resolveRawModelId('gemini-4-carbon', 'xhigh'), 'gemini-4-carbon-medium');
     assert.equal(catalog.resolveRawModelId('gemini-4-carbon-high'), 'gemini-4-carbon-high');
+    assert.equal(catalog.resolveRawModelId('gemini-helium', 'xhigh'), 'gemini-helium-xhigh');
     assert.equal(catalog.resolveRawModelId('gemini-pro-orchestrator'), 'gemini-pro-orchestrator');
     assert.equal(catalog.resolveRawModelId('gemini-pro-orchestrator', 'medium'), 'gemini-pro-orchestrator');
     assert.equal(catalog.resolveRawModelId('gpt-oss-120b-medium'), 'gpt-oss-120b-medium');
@@ -142,7 +162,7 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
     const reloaded = new AgyModelCatalog(tmpDir);
     assert.equal(reloaded.tier?.name, 'Google AI Ultra');
     const infos = reloaded.toLlmModelInfos('agy-acp');
-    assert.equal(infos.length, 4);
+    assert.equal(infos.length, 5);
     assert.deepEqual(infos[0].inputModalities, ['text', 'image']);
     assert.equal(infos[0].badge?.text, 'Ultra');
   } finally {

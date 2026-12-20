@@ -32,6 +32,7 @@ export class AgyAcpAdapter extends LlmAdapter {
     loadImage?: ImageBytesLoader;
     onCatalogError?: (error: string | undefined) => void;
     onTierUpdated?: (tierName: string | undefined) => void;
+    onCatalogUpdated?: () => void;
   }) {
     super();
     this.#getConfig = opts.getConfig;
@@ -41,6 +42,7 @@ export class AgyAcpAdapter extends LlmAdapter {
       new AgyModelCatalog({
         cacheDir: initialCfg.cacheDir,
         getMaxContextWindow: () => this.#getConfig().maxContextWindow,
+        onChange: opts.onCatalogUpdated,
       });
     this.#lastTierName = this.#catalog.tier?.name;
     this.#mcpBridge = opts.mcpBridge ?? new LoopbackMcpBridge();
@@ -99,7 +101,12 @@ export class AgyAcpAdapter extends LlmAdapter {
     if (signal?.aborted) {
       throw signal.reason ?? new Error('Model resolution aborted');
     }
-    if (!this.#catalog.snapshot) {
+    const snapshot = this.#catalog.snapshot;
+    const knownModel =
+      snapshot !== undefined &&
+      (snapshot.entries.some((entry) => entry.id === model) ||
+        snapshot.rawModels.some((raw) => raw.modelId === model));
+    if (!knownModel) {
       try {
         await Promise.race([
           this.#pool.ensureCatalogLoaded(),

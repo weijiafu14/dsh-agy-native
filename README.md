@@ -20,7 +20,7 @@ Third-party OAuth proxies that impersonate Antigravity clients directly against 
 - **First-Class Eager DSH Tools (`eagerMcpServers`)** — Mounts a loopback-only (`127.0.0.1:0`) Streamable-HTTP MCP bridge with per-session cryptographic tokens so DSH tools appear to Gemini/Claude as native first-class tools (no `call_mcp_tool` lazy-loading indirection or 2 KB output truncation).
 - **Parallel Tool Micro-Batching & Argument Sanitization** — Coalesces concurrent MCP `tools/call` arrivals into unified DSH `ToolCallBlock` batches and strips `agy`-injected `toolSummary` fields to preserve `additionalProperties: false` schemas.
 - **Shared ACP transport** — Conversations and auxiliary requests have separate ACP session IDs and authenticated MCP endpoints. Idle cleanup closes individual sessions. Cold replay represents historical images as text and forwards all new messages after the last assistant or tool result.
-- **Full Model & Thinking Level Support** — Automatically discovers all models available to your subscription tier (`Gemini 4 Neon` including `xhigh`, `Gemini 4 Carbon`, `Gemini 4 Argon`, `Gemini 4 Hydrogen` including `xhigh`, `Gemini 3.8 Flash`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, `Orchestrator`, etc.), native multimodal `ImageBlock` inputs, streaming `reasoning` chunks, and disjoint `TokenUsage` metrics.
+- **Full Model & Thinking Level Support** — Automatically discovers all models available to your subscription tier (`Gemini 4 Neon` including `xhigh`, `Gemini 4 Carbon`, `Gemini 4 Argon`, `Gemini Helium` including `xhigh`, `Gemini 4 Hydrogen` including `xhigh`, `Gemini 3.8 Flash`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, `Orchestrator`, etc.), native multimodal `ImageBlock` inputs, streaming `reasoning` chunks, and disjoint `TokenUsage` metrics.
 
 ---
 
@@ -64,7 +64,9 @@ npm pack
 dsh plugin --profile web add -w ./dsh-agy-native-0.2.0.tgz
 ```
 
-Once enabled, select **Antigravity (Google AI Ultra / Pro)** in the DSH model picker and choose both your model family (e.g., `Gemini 4 Carbon`, `Gemini 4 Hydrogen`) and reasoning effort (`Low`, `Medium`, `High`, `XHigh`).
+Once enabled, select **Antigravity (Google AI Ultra / Pro)** in the DSH model picker and choose both your model family (e.g., `Gemini 4 Carbon`, `Gemini Helium`, `Gemini 4 Hydrogen`) and reasoning effort (`Low`, `Medium`, `High`, `XHigh`).
+
+The model catalog is refreshed from `agy acp` at startup and with a 30-minute TTL, and catalog changes are published to DSH with `llm/models-updated`. Newly released families such as `Gemini Helium` appear without clearing `~/.dsh/cache` or restarting DSH.
 
 ---
 
