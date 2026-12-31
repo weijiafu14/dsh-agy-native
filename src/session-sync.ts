@@ -12,10 +12,16 @@ import type {
   AgyReplayMetadata,
   McpToolResultContentItem,
 } from './types.js';
+import {
+  AGY_MAX_MCP_TOOL_IMAGE_BASE64_BYTES,
+  AGY_MAX_REQUEST_IMAGE_BYTES,
+  isAbortFailure,
+} from './image-loader.js';
 
 export type ImageBytesLoader = (
   ref: ImageAttachmentRef,
   signal?: AbortSignal,
+  maxBytesOverride?: number,
 ) => Promise<{ base64: string; mimeType: string } | undefined>;
 
 function isDurableMessage(msg: RequestMessage): msg is Message {
@@ -344,6 +350,21 @@ function appendTextPart(parts: AcpPromptPart[], text: string): void {
   }
 }
 
+async function safeLoadImage(
+  loadImage: ImageBytesLoader | undefined,
+  ref: ImageAttachmentRef,
+  signal?: AbortSignal,
+  maxBytesOverride?: number,
+): Promise<{ base64: string; mimeType: string } | undefined> {
+  if (!loadImage) return undefined;
+  try {
+    return await loadImage(ref, signal, maxBytesOverride);
+  } catch (err) {
+    if (isAbortFailure(err, signal)) throw err;
+    return undefined;
+  }
+}
+
 async function appendBlocksWithImages(
   parts: AcpPromptPart[],
   blocks: readonly ContentBlock[],
@@ -364,7 +385,7 @@ async function appendBlocksWithImages(
           );
           break;
         }
-        const loaded = await loadImage(block.attachment, signal);
+        const loaded = await safeLoadImage(loadImage, block.attachment, signal);
         if (loaded) {
           parts.push({
             type: 'image',
@@ -403,18 +424,93 @@ async function appendBlocksWithImages(
   }
 }
 
+function countLiveImages(blocks: readonly ContentBlock[] | undefined): number {
+  if (!blocks) return 0;
+  let count = 0;
+  for (const b of blocks) {
+    if (b.type === 'image' && !b.offloaded) count += 1;
+  }
+  return count;
+}
+
+async function loadMcpImageWithinBudget(
+  ref: ImageAttachmentRef,
+  budget: { remainingBase64: number; perImageMaxBytes: number },
+  loadImage?: ImageBytesLoader,
+  signal?: AbortSignal,
+): Promise<
+  | { ok: true; item: Extract<McpToolResultContentItem, { type: 'image' }> }
+  | { ok: false; text: string }
+> {
+  const label = ref.name ?? ref.attachmentId;
+  const loaded = await safeLoadImage(loadImage, ref, signal, budget.perImageMaxBytes);
+  if (!loaded) {
+    return { ok: false, text: `[Image unavailable: ${label}]` };
+  }
+  if (loaded.base64.length > budget.remainingBase64) {
+    return { ok: false, text: `[Image omitted: tool result image budget exceeded (${label})]` };
+  }
+  budget.remainingBase64 -= loaded.base64.length;
+  return {
+    ok: true,
+    item: { type: 'image', data: loaded.base64, mimeType: loaded.mimeType },
+  };
+}
+
+async function appendTrailingBlocksToMcpItems(
+  items: McpToolResultContentItem[],
+  trailingBlocks: readonly ContentBlock[],
+  budget: { remainingBase64: number; perImageMaxBytes: number },
+  loadImage?: ImageBytesLoader,
+  signal?: AbortSignal,
+): Promise<void> {
+  const noteTextPieces: string[] = [];
+  const trailingImages: McpToolResultContentItem[] = [];
+  for (const block of trailingBlocks) {
+    if (block.type === 'image') {
+      if (!block.offloaded && loadImage) {
+        const res = await loadMcpImageWithinBudget(block.attachment, budget, loadImage, signal);
+        if (res.ok) trailingImages.push(res.item);
+        else noteTextPieces.push(res.text);
+        continue;
+      }
+      noteTextPieces.push(blocksToPlainText([block]));
+    } else {
+      const piece = blocksToPlainText([block]).trim();
+      if (piece) noteTextPieces.push(piece);
+    }
+  }
+  if (noteTextPieces.length > 0) {
+    items.push({
+      type: 'text',
+      text: `<dsh_context_note>\n${noteTextPieces.join('\n\n')}\n</dsh_context_note>`,
+    });
+  }
+  items.push(...trailingImages);
+}
+
 /**
  * Convert a DSH `ToolResultMessage`'s blocks (including live images from e.g. `read_image`)
  * plus any mid-turn trailing messages into structured MCP `tools/call` content blocks.
- * Trailing notes are emitted in a separate content item so the tool output itself is never mutated.
+ * Enforces a cumulative base64 image budget so `CallToolResult` stays under `agy`'s 1 MiB cap.
  */
 export async function buildMcpToolResultContent(opts: {
   content: readonly ContentBlock[];
   trailingNotes?: readonly string[];
+  trailingBlocks?: readonly ContentBlock[];
   loadImage?: ImageBytesLoader;
   signal?: AbortSignal;
+  maxTotalImageBase64Bytes?: number;
 }): Promise<McpToolResultContentItem[]> {
   const items: McpToolResultContentItem[] = [];
+  const liveImages = countLiveImages(opts.content) + countLiveImages(opts.trailingBlocks);
+  const budget = {
+    remainingBase64: opts.maxTotalImageBase64Bytes ?? AGY_MAX_MCP_TOOL_IMAGE_BASE64_BYTES,
+    perImageMaxBytes:
+      liveImages > 1
+        ? Math.max(64_000, Math.floor(AGY_MAX_REQUEST_IMAGE_BYTES / liveImages))
+        : AGY_MAX_REQUEST_IMAGE_BYTES,
+  };
 
   for (const block of opts.content) {
     if (block.type === 'text') {
@@ -429,15 +525,14 @@ export async function buildMcpToolResultContent(opts: {
 
     if (block.type === 'image') {
       if (!block.offloaded && opts.loadImage) {
-        const loaded = await opts.loadImage(block.attachment, opts.signal);
-        if (loaded) {
-          items.push({
-            type: 'image',
-            data: loaded.base64,
-            mimeType: loaded.mimeType,
-          });
-          continue;
-        }
+        const res = await loadMcpImageWithinBudget(
+          block.attachment,
+          budget,
+          opts.loadImage,
+          opts.signal,
+        );
+        items.push(res.ok ? res.item : { type: 'text', text: res.text });
+        continue;
       }
       const fallback = `[Image ${block.offloaded ? 'offloaded' : 'reference'}: ${block.attachment.name ?? block.attachment.attachmentId} (${block.attachment.width}x${block.attachment.height})]`;
       items.push({ type: 'text', text: fallback });
@@ -454,7 +549,15 @@ export async function buildMcpToolResultContent(opts: {
     items.push({ type: 'text', text: '' });
   }
 
-  if (opts.trailingNotes && opts.trailingNotes.length > 0) {
+  if (opts.trailingBlocks && opts.trailingBlocks.length > 0) {
+    await appendTrailingBlocksToMcpItems(
+      items,
+      opts.trailingBlocks,
+      budget,
+      opts.loadImage,
+      opts.signal,
+    );
+  } else if (opts.trailingNotes && opts.trailingNotes.length > 0) {
     items.push({
       type: 'text',
       text: `<dsh_context_note>\n${opts.trailingNotes.join('\n\n')}\n</dsh_context_note>`,
@@ -462,6 +565,26 @@ export async function buildMcpToolResultContent(opts: {
   }
 
   return items;
+}
+
+async function appendIncrementalToolResultParts(
+  parts: AcpPromptPart[],
+  toolMsg: ToolResultMessage,
+  loadImage?: ImageBytesLoader,
+  signal?: AbortSignal,
+  nativeAudioModel?: boolean,
+): Promise<void> {
+  const status = toolMsg.isError ? 'error' : 'ok';
+  const hasLiveImage =
+    Boolean(loadImage) && toolMsg.content.some((b) => b.type === 'image' && !b.offloaded);
+  if (!hasLiveImage) {
+    const out = blocksToPlainText(toolMsg.content);
+    appendTextPart(parts, `<tool_result id="${toolMsg.toolCallId}" status="${status}">\n${out}\n</tool_result>`);
+    return;
+  }
+  appendTextPart(parts, `<tool_result id="${toolMsg.toolCallId}" status="${status}">`);
+  await appendBlocksWithImages(parts, toolMsg.content, loadImage, signal, nativeAudioModel);
+  appendTextPart(parts, '</tool_result>');
 }
 
 /** Convert incremental tail messages into ACP prompt parts, placing ambient snapshots before primary inputs. */
@@ -508,11 +631,12 @@ export async function buildIncrementalPromptParts(opts: {
       continue;
     }
     if (msg.role === 'tool') {
-      const toolMsg = msg as ToolResultMessage;
-      const out = blocksToPlainText(toolMsg.content);
-      appendTextPart(
+      await appendIncrementalToolResultParts(
         parts,
-        `<tool_result id="${toolMsg.toolCallId}" status="${toolMsg.isError ? 'error' : 'ok'}">\n${out}\n</tool_result>`,
+        msg as ToolResultMessage,
+        opts.loadImage,
+        opts.signal,
+        opts.nativeAudioModel,
       );
     }
   }
@@ -631,6 +755,7 @@ export interface PendingToolResolution {
   text: string;
   isError?: boolean;
   trailingNotes?: readonly string[];
+  trailingBlocks?: readonly ContentBlock[];
 }
 
 export type SessionSyncDecision =
@@ -865,6 +990,8 @@ export function planSessionSync(opts: {
   if (pendingToolCallIds.size > 0 && opts.activeAcpSessionId) {
     const resultByCallId = new Map<string, ToolResultMessage>();
     const trailingNotes: string[] = [];
+    const trailingBlocks: ContentBlock[] = [];
+    let hasTrailingImage = false;
 
     // Scan from the last assistant message carrying any of the dispatched pending toolCallIds
     let toolTurnStartIdx = -1;
@@ -887,6 +1014,10 @@ export function planSessionSync(opts: {
         } else if (msg.role === 'developer' || msg.role === 'user') {
           const text = blocksToPlainText(msg.content).trim();
           if (text) trailingNotes.push(text);
+          if (msg.content.some((b) => b.type === 'image')) {
+            hasTrailingImage = true;
+          }
+          trailingBlocks.push(...msg.content);
         } else if (msg.role === 'system') {
           const priorSys = cleanSystemPromptText(
             extractSystemPrompt(messages, opts.explicitSystem, toolTurnStartIdx),
@@ -894,6 +1025,7 @@ export function planSessionSync(opts: {
           const nextSys = cleanSystemPromptText(systemMessageText(msg));
           if (nextSys && nextSys !== priorSys) {
             trailingNotes.push(nextSys);
+            trailingBlocks.push({ type: 'text', text: nextSys });
           }
         }
       }
@@ -922,6 +1054,9 @@ export function planSessionSync(opts: {
             text: blocksToPlainText(toolMsg.content),
             isError: toolMsg.isError,
             ...(isLast && trailingNotes.length > 0 ? { trailingNotes } : {}),
+            ...(isLast && hasTrailingImage && trailingBlocks.length > 0
+              ? { trailingBlocks }
+              : {}),
           };
         });
         return { kind: 'resolve-pending-tools', resolutions };

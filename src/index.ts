@@ -1,9 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment';
 import type { AdapterRegistrationHandle, LlmConfigurableProvider } from '@deepseek-ai/dsh-llm';
 import { AgyAcpAdapter } from './adapter.js';
 import { Config, DEFAULT_PROVIDER_NAME, resolveAgyAcpConfig, type RawPluginConfig } from './config.js';
-import type { ImageBytesLoader } from './session-sync.js';
+import { createAttachmentImageLoader } from './image-loader.js';
 
 export const name = 'dsh-agy-native';
 
@@ -46,18 +46,9 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
 
   const directoryHandle = ctx.llm.registerConfigurableProviders([makeDirectoryEntry()]);
 
-  const loadImage: ImageBytesLoader = async (
-    ref: ImageAttachmentRef,
-    signal?: AbortSignal,
-  ) => {
-    const attachments = ctx.get('attachments' as never, false) as AttachmentStore | undefined;
-    if (!attachments?.readImage) return undefined;
-    const stored = await attachments.readImage(ref, signal);
-    return {
-      base64: Buffer.from(stored.data).toString('base64'),
-      mimeType: stored.ref.mediaType,
-    };
-  };
+  const loadImage = createAttachmentImageLoader(
+    () => ctx.get('attachments' as never, false) as AttachmentStore | undefined,
+  );
 
   const adapter = new AgyAcpAdapter({
     getConfig: settings,
