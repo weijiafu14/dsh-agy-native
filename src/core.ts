@@ -99,6 +99,14 @@ export {
   type InFlightTurnUsageState,
 } from './worker-pool.js';
 
+export {
+  AGY_MAX_MCP_TOOL_IMAGE_BASE64_BYTES,
+  AGY_MAX_REQUEST_IMAGE_BYTES,
+  AGY_MAX_REQUEST_IMAGE_PIXELS,
+  computeProjectedImageTarget,
+  createAttachmentImageLoader,
+} from './image-loader.js';
+
 export { AgyAcpAdapter } from './adapter.js';
 export {
   Config,

@@ -728,6 +728,7 @@ export class SessionRuntime {
             const content = await buildMcpToolResultContent({
               content: res.content,
               trailingNotes: res.trailingNotes,
+              trailingBlocks: res.trailingBlocks,
               loadImage: this.#loadImage,
               signal: options.signal,
             });
